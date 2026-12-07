@@ -1,5 +1,12 @@
 # iphone-cli (`iph`)
 
+[![crates.io](https://img.shields.io/crates/v/iphone-cli.svg)](https://crates.io/crates/iphone-cli)
+[![CI](https://github.com/HyunSeob/iphone-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunSeob/iphone-cli/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![iOS 27+](https://img.shields.io/badge/iOS-27%2B-black?logo=apple)
+![Host: macOS | Windows](https://img.shields.io/badge/host-macOS%20%7C%20Windows-lightgrey)
+[![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2)](#mcp)
+
 **Let AI agents read and operate any app on a real iPhone — straight from your terminal.**
 
 **No Xcode. No WebDriverAgent. No app installed on the phone. 100% Rust.**

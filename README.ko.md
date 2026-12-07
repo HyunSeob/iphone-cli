@@ -1,5 +1,12 @@
 # iphone-cli (`iph`)
 
+[![crates.io](https://img.shields.io/crates/v/iphone-cli.svg)](https://crates.io/crates/iphone-cli)
+[![CI](https://github.com/HyunSeob/iphone-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunSeob/iphone-cli/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![iOS 27+](https://img.shields.io/badge/iOS-27%2B-black?logo=apple)
+![Host: macOS | Windows](https://img.shields.io/badge/host-macOS%20%7C%20Windows-lightgrey)
+[![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2)](#mcp)
+
 **AI 에이전트가 실제 아이폰의 아무 앱이나 터미널에서 읽고 조작할 수 있는 CLI & MCP 서버.**
 
 **No Xcode. No WebDriverAgent. No app installed on the phone. 100% Rust.**
