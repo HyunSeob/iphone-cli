@@ -7,5 +7,6 @@ pub mod display;
 pub mod input;
 pub mod media;
 pub mod pinch;
+pub(crate) mod remote;
 pub mod session;
 pub mod wifi;

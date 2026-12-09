@@ -82,11 +82,33 @@ pub(crate) fn valid_udid(udid: &str) -> bool {
         && udid.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
+/// Which check verified a saved address. Lockdown addresses (`.addr`) also
+/// come from discovery; RemotePairing addresses (`.remote`) only from
+/// `iph connect`, so a home Wi-Fi address found later never replaces a VPN one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verified {
+    Lockdown,
+    RemotePairing,
+}
+
+impl Verified {
+    fn file(self, udid: &str) -> String {
+        match self {
+            Self::Lockdown => format!("{udid}.addr"),
+            Self::RemotePairing => format!("{udid}.remote"),
+        }
+    }
+}
+
 pub(crate) fn cached(udid: &str) -> Option<WifiAddress> {
+    cached_as(udid, Verified::Lockdown)
+}
+
+pub(crate) fn cached_as(udid: &str, by: Verified) -> Option<WifiAddress> {
     if !valid_udid(udid) {
         return None;
     }
-    std::fs::read_to_string(paths::state_dir().join(format!("{udid}.addr")))
+    std::fs::read_to_string(paths::state_dir().join(by.file(udid)))
         .ok()?
         .trim()
         .parse()
@@ -95,6 +117,15 @@ pub(crate) fn cached(udid: &str) -> Option<WifiAddress> {
 
 /// Atomic replacement is shared by manual registration and verified discovery.
 pub(crate) fn save(state: &Path, udid: &str, address: WifiAddress) -> std::io::Result<()> {
+    save_as(state, udid, Verified::Lockdown, address)
+}
+
+pub(crate) fn save_as(
+    state: &Path,
+    udid: &str,
+    by: Verified,
+    address: WifiAddress,
+) -> std::io::Result<()> {
     if !valid_udid(udid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -102,7 +133,7 @@ pub(crate) fn save(state: &Path, udid: &str, address: WifiAddress) -> std::io::R
         ));
     }
     paths::ensure_private_dir(state)?;
-    let temporary = state.join(format!("{udid}.addr.{}.tmp", uuid::Uuid::new_v4()));
+    let temporary = state.join(format!("{}.{}.tmp", by.file(udid), uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = paths::private_file()
             .write(true)
@@ -110,7 +141,7 @@ pub(crate) fn save(state: &Path, udid: &str, address: WifiAddress) -> std::io::R
             .open(&temporary)?;
         file.write_all(address.to_string().as_bytes())?;
         drop(file);
-        std::fs::rename(&temporary, state.join(format!("{udid}.addr")))
+        std::fs::rename(&temporary, state.join(by.file(udid)))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);

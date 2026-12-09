@@ -60,6 +60,12 @@ pub fn touchscreens(udid: &str) -> PathBuf {
     state_dir().join(format!("{udid}.touchscreens"))
 }
 
+/// The RemotePairing record `iph connect` creates for reaching the phone
+/// where lockdown refuses connections, such as over a VPN.
+pub fn remote_pairing_record(udid: &str) -> PathBuf {
+    state_dir().join(format!("{udid}.rppair"))
+}
+
 pub fn daemon_pid(udid: &str) -> PathBuf {
     state_dir().join(format!("{udid}.pid"))
 }

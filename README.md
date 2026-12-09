@@ -138,6 +138,8 @@ iph --udid <UDID> read
 
 The Apple device service is still required. CLI, MCP and scripts share the saved address for the selected UDID; register it again if the IP changes. [Connection details](docs/onboarding.md#ip-직접-연결) (Korean).
 
+**Over a VPN (Tailscale, WireGuard).** The phone drops lockdown connections that arrive over a VPN, so for such an address `connect` falls back to RemotePairing. Run it once with the VPN address while the phone is also on USB or the same Wi-Fi: iph pairs for RemotePairing (no prompt) and saves the address separately, and later commands use it whenever no USB or Wi-Fi route works. The phone has to be on some Wi-Fi (a hotspot works); in testing it refused both services on cellular alone.
+
 ## Commands
 
 Every command prints JSON; add `--human` for people. The device is chosen by `--udid`, then `IPH_UDID`, then `udid` in `~/.config/iph/config.toml`, then the only connected phone. With several phones and none chosen, you get an error with the list.

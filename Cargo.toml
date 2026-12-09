@@ -34,6 +34,7 @@ idevice = { version = "=0.1.68", features = [
   "tss",
   "heartbeat",
   "syslog_relay",
+  "remote_pairing",
 ] }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
