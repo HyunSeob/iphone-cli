@@ -105,29 +105,38 @@ pub async fn run(udid: &str, args: Args) -> Res {
     Ok(fields)
 }
 
-/// Pairs over USB or the same Wi-Fi the first time, so run it once there.
+/// Pairs over USB or the same Wi-Fi the first time, or again when the phone
+/// rejects the saved record, so run it there in those cases.
 async fn remote_probe(udid: &str, ip: WifiAddress) -> Res<Identity> {
     let failed = |code: &str, e: anyhow::Error| Fail::not_sent(code, format!("{e:#}"));
-    let mut record = match remote::load_record(udid).await {
-        Some(record) => record,
-        None => {
-            let route = conn::route(udid).await.map_err(|e| {
-                failed("remote_pairing_unpaired", e).hint(t(
-                    "VPN 주소는 처음 한 번 폰이 USB나 같은 Wi-Fi에 있을 때 `iph connect --ip`로 등록하세요.",
-                    "Register a VPN address once while the phone is on USB or the same Wi-Fi.",
-                ))
-            })?;
-            remote::pair(udid, &*route.provider)
-                .await
-                .map_err(|e| failed("remote_pairing_failed", e))?
-        }
-    };
-    let tunnel = remote::open(ip, &mut record)
-        .await
-        .map_err(|e| failed("remote_pairing_failed", e).hint(t(
+    let unreachable = |e| {
+        failed("remote_pairing_failed", e).hint(t(
             "폰이 Wi-Fi(핫스팟 포함)에 붙어 있고 잠금이 풀려 있는지 확인하세요. 셀룰러만으로는 폰이 연결을 받지 않습니다.",
             "Check the phone is on some Wi-Fi (a hotspot works) and unlocked. On cellular alone the phone refuses the connection.",
-        )))?;
+        ))
+    };
+    let saved = remote::load_record(udid).await;
+    let identifier = saved.as_ref().map(|r| r.identifier.clone());
+    let first = match saved {
+        Some(mut record) => Some(remote::open(ip, &mut record).await),
+        None => None,
+    };
+    let tunnel = match first {
+        Some(Ok(tunnel)) => tunnel,
+        Some(Err(e)) if !remote::rejected(&e) => return Err(unreachable(e)),
+        _ => {
+            let route = conn::route(udid).await.map_err(|e| {
+                failed("remote_pairing_unpaired", e).hint(t(
+                    "VPN 주소는 폰이 USB나 같은 Wi-Fi에도 있을 때 `iph connect --ip`로 등록하세요. 처음 한 번과, 폰이 저장된 기록을 거절할 때입니다.",
+                    "Register a VPN address while the phone is also on USB or the same Wi-Fi: once, and again when the phone rejects the saved record.",
+                ))
+            })?;
+            let mut record = remote::pair(udid, &*route.provider, identifier)
+                .await
+                .map_err(|e| failed("remote_pairing_failed", e))?;
+            remote::open(ip, &mut record).await.map_err(unreachable)?
+        }
+    };
     remote::identity(&tunnel.rsd).ok_or_else(|| {
         Fail::not_sent(
             "wifi_identity_unavailable",

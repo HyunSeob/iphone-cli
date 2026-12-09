@@ -45,9 +45,28 @@ pub(crate) async fn load_record(udid: &str) -> Option<RpPairingFile> {
         .ok()
 }
 
+/// The phone no longer accepts the saved record, e.g. after its pairings were reset.
+#[derive(Debug)]
+pub(crate) struct RecordRejected;
+
+impl std::fmt::Display for RecordRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the phone rejected the saved RemotePairing record")
+    }
+}
+
+pub(crate) fn rejected(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RecordRejected>().is_some()
+}
+
 /// Pair over `provider` (USB or same-Wi-Fi lockdown) and save the record.
-/// The identifier is random so two computers never share a slot on the phone.
-pub(crate) async fn pair(udid: &str, provider: &dyn IdeviceProvider) -> Result<RpPairingFile> {
+/// A new identifier is random so two computers never share a slot on the
+/// phone; re-pairing keeps the old one so the phone replaces its entry.
+pub(crate) async fn pair(
+    udid: &str,
+    provider: &dyn IdeviceProvider,
+    identifier: Option<String>,
+) -> Result<RpPairingFile> {
     let path = paths::remote_pairing_record(udid);
     let service = step(
         "RemotePairing lockdown service",
@@ -56,7 +75,8 @@ pub(crate) async fn pair(udid: &str, provider: &dyn IdeviceProvider) -> Result<R
     .await?;
     let mut client = service.into_client(conn::LABEL)?;
     let mut record = RpPairingFile::generate(conn::LABEL);
-    record.identifier = uuid::Uuid::new_v4().to_string().to_uppercase();
+    record.identifier =
+        identifier.unwrap_or_else(|| uuid::Uuid::new_v4().to_string().to_uppercase());
     // The phone answers pair-setup only after a pair-verify attempt failed.
     // An iPhone shows no PIN here; SRP then uses the default one.
     step(
@@ -85,7 +105,9 @@ pub(crate) async fn open(address: WifiAddress, record: &mut RpPairingFile) -> Re
     let socket: Box<dyn ReadWrite> = Box::new(control);
     let mut client = RemotePairingClient::new(RpPairingSocket::new(socket), conn::LABEL);
     step("RemotePairing handshake", client.attempt_pair_verify()).await?;
-    step("RemotePairing pair-verify", client.validate_pairing(record)).await?;
+    step("RemotePairing pair-verify", client.validate_pairing(record))
+        .await
+        .context(RecordRejected)?;
     let listener = step("RemotePairing createListener", client.create_tcp_listener()).await?;
     let stream = step(
         "RemotePairing tunnel connect",
@@ -107,7 +129,13 @@ pub(crate) async fn open_verified(udid: &str, address: WifiAddress) -> Result<Tu
     let mut record = load_record(udid).await.context(
         "no RemotePairing record; run `iph connect --ip` once over USB or the same Wi-Fi",
     )?;
-    let tunnel = open(address, &mut record).await?;
+    let tunnel = open(address, &mut record).await.map_err(|e| {
+        if rejected(&e) {
+            e.context("run `iph connect --ip` again over USB or the same Wi-Fi to pair anew")
+        } else {
+            e
+        }
+    })?;
     match identity(&tunnel.rsd) {
         Some(found) if found.udid.eq_ignore_ascii_case(udid) => Ok(tunnel),
         Some(_) => bail!("the address belongs to a different iPhone"),
@@ -144,6 +172,16 @@ mod tests {
             protocol_version: 1,
             uuid: "test".into(),
         }
+    }
+
+    #[test]
+    fn only_a_pair_verify_rejection_counts_as_a_stale_record() {
+        let verify: Result<()> = Err(anyhow::anyhow!("pairing rejected"));
+        let stale = verify.context(RecordRejected).context("open").unwrap_err();
+        assert!(rejected(&stale));
+        assert!(!rejected(
+            &anyhow::anyhow!("connection refused").context("open")
+        ));
     }
 
     #[test]
