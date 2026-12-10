@@ -138,7 +138,7 @@ iph --udid <UDID> read
 
 The Apple device service is still required. CLI, MCP and scripts share the saved address for the selected UDID; register it again if the IP changes. [Connection details](docs/onboarding.md#ip-직접-연결) (Korean).
 
-**Over a VPN (Tailscale, WireGuard).** The phone drops lockdown connections that arrive over a VPN, so for such an address `connect` falls back to RemotePairing. Run it once with the VPN address while the phone is also on USB or the same Wi-Fi: iph pairs for RemotePairing (no prompt) and saves the address separately, and later commands use it whenever no USB or Wi-Fi route works. The phone has to be on some Wi-Fi (a hotspot works); in testing it refused both services on cellular alone.
+**Over a VPN (Tailscale, WireGuard).** The phone drops lockdown connections that arrive over a VPN, so for such an address `connect` falls back to RemotePairing. Run it once with the VPN address while the phone is also reachable over USB or trusted same-Wi-Fi lockdown: iph reads Bonjour's advertised RemotePairing port, checks the requested endpoint before pairing (no prompt), and saves the address and port separately from the LAN address. Bonjour discovery needs the same LAN; otherwise set `IPH_REMOTE_PAIRING_PORT` explicitly for registration. The daemon uses the saved port. Later commands race the registered RemotePairing route against USB/Wi-Fi so a stale LAN address does not delay the VPN. The phone has to be on some Wi-Fi (a hotspot works); in testing it refused both services on cellular alone.
 
 ## Commands
 

@@ -19,7 +19,7 @@ use idevice::{
 };
 
 use super::{
-    address::{self, Verified, WifiAddress},
+    address::{self, WifiAddress},
     discovery::{self, Discovery},
     identity::{self, Identity},
     remote,
@@ -434,22 +434,39 @@ fn t0_stamp() -> u128 {
         .unwrap_or(0)
 }
 
-/// Open the userspace tunnel and read the RSD service list. When no lockdown
-/// route works, try the address `iph connect` verified over RemotePairing.
+/// Race verified RemotePairing against lockdown so a stale LAN address never
+/// delays a working VPN route. Only connection establishment is raced.
 pub async fn open_tunnel(udid: &str) -> Result<Tunnel> {
-    let lockdown = with_discovery(udid, discovery::read().await, |mut route| async move {
-        let mut tunnel = open_tunnel_with_provider(&*route.provider, &route.connection).await?;
-        tunnel.heartbeat = route.heartbeat.take();
-        Ok(tunnel)
-    })
-    .await;
-    match (lockdown, address::cached_as(udid, Verified::RemotePairing)) {
-        // Boxed: the RemotePairing handshake would otherwise enlarge every
-        // future that awaits a tunnel.
-        (Err(e), Some(address)) => Box::pin(remote::open_verified(udid, address))
-            .await
-            .map_err(|r| anyhow::anyhow!("{e:#}; RemotePairing {address}: {r:#}")),
-        (result, _) => result,
+    let lockdown = Box::pin(async {
+        with_discovery(udid, discovery::read().await, |mut route| async move {
+            let mut tunnel = open_tunnel_with_provider(&*route.provider, &route.connection).await?;
+            tunnel.heartbeat = route.heartbeat.take();
+            Ok(tunnel)
+        })
+        .await
+    });
+    match address::cached_remote(udid) {
+        Some(endpoint) => {
+            first_tunnel(lockdown, Box::pin(remote::open_verified(udid, endpoint))).await
+        }
+        None => lockdown.await,
+    }
+}
+
+async fn first_tunnel<T>(
+    lockdown: impl Future<Output = Result<T>>,
+    remote: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(lockdown, remote);
+    tokio::select! {
+        result = &mut lockdown => match result {
+            Ok(tunnel) => Ok(tunnel),
+            Err(error) => remote.await.map_err(|other| anyhow::anyhow!("lockdown: {error:#}; RemotePairing: {other:#}")),
+        },
+        result = &mut remote => match result {
+            Ok(tunnel) => Ok(tunnel),
+            Err(error) => lockdown.await.map_err(|other| anyhow::anyhow!("lockdown: {other:#}; RemotePairing: {error:#}")),
+        },
     }
 }
 
@@ -509,6 +526,51 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+
+    #[tokio::test]
+    async fn working_vpn_does_not_wait_for_a_stalled_lockdown_route() {
+        let tunnel = tokio::time::timeout(
+            Duration::from_secs(1),
+            first_tunnel(std::future::pending::<Result<&str>>(), async { Ok("vpn") }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tunnel, "vpn");
+    }
+
+    #[tokio::test]
+    async fn one_failed_route_does_not_hide_the_other_and_both_errors_survive() {
+        for remote_fails in [true, false] {
+            let result = first_tunnel(
+                async {
+                    if remote_fails {
+                        Ok("lockdown")
+                    } else {
+                        bail!("lockdown refused")
+                    }
+                },
+                async {
+                    if remote_fails {
+                        bail!("remote refused")
+                    } else {
+                        Ok("remote")
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, if remote_fails { "lockdown" } else { "remote" });
+        }
+        let error = first_tunnel(
+            async { Err::<(), _>(anyhow::anyhow!("lockdown refused")) },
+            async { Err::<(), _>(anyhow::anyhow!("remote refused")) },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("lockdown refused") && error.contains("remote refused"));
+    }
 
     fn discovered(
         udid: &str,
@@ -694,7 +756,10 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                    assert_eq!(session.tunnel.as_ref().unwrap().closed(), Some("heartbeat ended"));
+                    assert_eq!(
+                        session.tunnel.as_ref().unwrap().closed(),
+                        Some("heartbeat ended")
+                    );
                     session.refresh_connection();
                     assert!(session.tunnel.is_none());
                     assert!(session.connection().is_none());

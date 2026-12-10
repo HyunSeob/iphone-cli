@@ -8,5 +8,6 @@ pub mod input;
 pub mod media;
 pub mod pinch;
 pub(crate) mod remote;
+pub(crate) mod remote_endpoint;
 pub mod session;
 pub mod wifi;

@@ -11,7 +11,7 @@ use crate::{
         address::{self, Verified, WifiAddress},
         conn,
         identity::{self, Identity},
-        remote,
+        remote, remote_endpoint,
     },
     fields,
     i18n::t,
@@ -86,15 +86,30 @@ pub async fn run(udid: &str, args: Args) -> Res {
     let state = paths::state_dir();
     let mut fields = match register_at(&state, udid, args.ip, Verified::Lockdown, probe).await {
         Ok(fields) => fields,
-        Err(lockdown) if matches!(lockdown.code.as_str(), "invalid_argument" | "not_paired") => {
+        Err(lockdown) if !remote_fallback(&lockdown) => {
             return Err(lockdown);
         }
         Err(lockdown) => {
             // Boxed so the MCP dispatcher's future stays small.
-            let probe = Box::pin(remote_probe(udid, args.ip));
-            register_at(&state, udid, args.ip, Verified::RemotePairing, probe)
+            let endpoint = Box::pin(remote_endpoint::discover(udid, args.ip))
                 .await
-                .map_err(|r| lockdown.with("remote_pairing_error", format!("{}: {}", r.code, r.message)))?
+                .map_err(|error| {
+                    lockdown
+                        .clone()
+                        .with("remote_pairing_error", format!("{error:#}"))
+                })?;
+            let probe = Box::pin(remote_probe(udid, endpoint));
+            register_at(
+                &state,
+                udid,
+                args.ip,
+                Verified::RemotePairing(endpoint.port.get()),
+                probe,
+            )
+            .await
+            .map_err(|r| {
+                lockdown.with("remote_pairing_error", format!("{}: {}", r.code, r.message))
+            })?
         }
     };
     // An existing daemon may still hold a tunnel to the previous address.
@@ -105,9 +120,16 @@ pub async fn run(udid: &str, args: Args) -> Res {
     Ok(fields)
 }
 
+fn remote_fallback(error: &Fail) -> bool {
+    matches!(
+        error.code.as_str(),
+        "wifi_connect_failed" | "wifi_session_failed"
+    )
+}
+
 /// Pairs over USB or the same Wi-Fi the first time, or again when the phone
 /// rejects the saved record, so run it there in those cases.
-async fn remote_probe(udid: &str, ip: WifiAddress) -> Res<Identity> {
+async fn remote_probe(udid: &str, endpoint: address::RemoteAddress) -> Res<Identity> {
     let failed = |code: &str, e: anyhow::Error| Fail::not_sent(code, format!("{e:#}"));
     let unreachable = |e| {
         failed("remote_pairing_failed", e).hint(t(
@@ -118,7 +140,7 @@ async fn remote_probe(udid: &str, ip: WifiAddress) -> Res<Identity> {
     let saved = remote::load_record(udid).await;
     let identifier = saved.as_ref().map(|r| r.identifier.clone());
     let first = match saved {
-        Some(mut record) => Some(remote::open(ip, &mut record).await),
+        Some(mut record) => Some(remote::open(endpoint, &mut record).await),
         None => None,
     };
     let tunnel = match first {
@@ -134,7 +156,9 @@ async fn remote_probe(udid: &str, ip: WifiAddress) -> Res<Identity> {
             let mut record = remote::pair(udid, &*route.provider, identifier)
                 .await
                 .map_err(|e| failed("remote_pairing_failed", e))?;
-            remote::open(ip, &mut record).await.map_err(unreachable)?
+            remote::open(endpoint, &mut record)
+                .await
+                .map_err(unreachable)?
         }
     };
     remote::identity(&tunnel.rsd).ok_or_else(|| {
@@ -205,7 +229,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let v = register_at(&dir, udid, vpn, Verified::RemotePairing, async {
+        let v = register_at(&dir, udid, vpn, Verified::RemotePairing(55744), async {
             Ok(identity(udid))
         })
         .await
@@ -213,8 +237,29 @@ mod tests {
         assert_eq!(v["source"], "remote_pairing");
         let read = |ext: &str| std::fs::read_to_string(dir.join(format!("{udid}.{ext}"))).unwrap();
         assert_eq!(read("addr"), lan.to_string());
-        assert_eq!(read("remote"), vpn.to_string());
+        let endpoint: address::RemoteAddress = read("remote").parse().unwrap();
+        assert_eq!(endpoint.address, vpn);
+        assert_eq!(endpoint.port.get(), 55744);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_lockdown_transport_or_session_failures_try_remote_pairing() {
+        for (code, expected) in [
+            ("wifi_connect_failed", true),
+            ("wifi_session_failed", true),
+            ("invalid_argument", false),
+            ("not_paired", false),
+            ("wifi_device_mismatch", false),
+            ("connection_save_failed", false),
+            ("wifi_identity_unavailable", false),
+        ] {
+            assert_eq!(
+                remote_fallback(&Fail::not_sent(code, "test")),
+                expected,
+                "{code}"
+            );
+        }
     }
 
     #[tokio::test]

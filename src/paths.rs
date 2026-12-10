@@ -110,3 +110,69 @@ pub fn private_file() -> std::fs::OpenOptions {
     }
     options
 }
+
+/// Replace private state without exposing a partially written record.
+pub(crate) fn write_private_atomic(
+    state: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    ensure_private_dir(state)?;
+    let temporary = state.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = private_file()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, state.join(name))
+    })();
+    if result.is_err()
+        && let Err(error) = std::fs::remove_file(&temporary)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "cannot remove temporary state file");
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_record_replacement_is_private_and_failed_commit_leaves_no_temporary_file() {
+        let state = std::env::temp_dir().join(format!("iph-record-{}", uuid::Uuid::new_v4()));
+        write_private_atomic(&state, "TEST.rppair", b"old record").unwrap();
+        write_private_atomic(&state, "TEST.rppair", b"new record").unwrap();
+        assert_eq!(
+            std::fs::read(state.join("TEST.rppair")).unwrap(),
+            b"new record"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(state.join("TEST.rppair"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let blocked = state.join("BLOCKED.rppair");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), "existing").unwrap();
+        assert!(write_private_atomic(&state, "BLOCKED.rppair", b"replacement").is_err());
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("keep")).unwrap(),
+            "existing"
+        );
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 2);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+}

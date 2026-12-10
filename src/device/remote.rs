@@ -8,36 +8,26 @@
 //! (USB or the same Wi-Fi; promptless there), then reaches the phone with
 //! pair-verify → createListener → TLS-PSK.
 
-use std::{io::Write, time::Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use idevice::{
-    IdeviceService, ReadWrite,
+    IdeviceError, IdeviceService, ReadWrite,
     provider::IdeviceProvider,
     remote_pairing::{
         RemotePairingClient, RemotePairingLockdownService, RpPairingFile, RpPairingSocket,
-        connect_tls_psk_tunnel_native,
+        connect_tls_psk_tunnel_native, errors::RemotePairingError,
     },
     rsd::RsdHandshake,
 };
 use tokio::net::TcpStream;
 
 use super::{
-    address::WifiAddress,
+    address::RemoteAddress,
     conn::{self, Heartbeat, Tunnel, step},
     identity::Identity,
 };
 use crate::paths;
-
-/// Bonjour advertises the port, but Bonjour does not cross a VPN.
-const DEFAULT_PORT: u16 = 49152;
-
-fn port() -> u16 {
-    std::env::var("IPH_REMOTE_PAIRING_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(DEFAULT_PORT)
-}
 
 pub(crate) async fn load_record(udid: &str) -> Option<RpPairingFile> {
     RpPairingFile::read_from_file(paths::remote_pairing_record(udid))
@@ -84,34 +74,65 @@ pub(crate) async fn pair(
         client.connect(&mut record, || async { "000000".to_string() }),
     )
     .await?;
-    paths::ensure_private_dir(&paths::state_dir())?;
-    paths::private_file()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .and_then(|mut f| f.write_all(&record.to_bytes()))
-        .with_context(|| format!("cannot save {}", path.display()))?;
+    paths::write_private_atomic(
+        &paths::state_dir(),
+        &format!("{udid}.rppair"),
+        &record.to_bytes(),
+    )
+    .with_context(|| format!("cannot save {}", path.display()))?;
     Ok(record)
 }
 
-pub(crate) async fn open(address: WifiAddress, record: &mut RpPairingFile) -> Result<Tunnel> {
-    let t0 = Instant::now();
+async fn control(
+    endpoint: RemoteAddress,
+) -> Result<RemotePairingClient<RpPairingSocket<Box<dyn ReadWrite>>>> {
     let control = step(
         "RemotePairing connect",
-        TcpStream::connect(address.socket_addr(port())),
+        TcpStream::connect(endpoint.address.socket_addr(endpoint.port.get())),
     )
     .await?;
     let socket: Box<dyn ReadWrite> = Box::new(control);
     let mut client = RemotePairingClient::new(RpPairingSocket::new(socket), conn::LABEL);
     step("RemotePairing handshake", client.attempt_pair_verify()).await?;
-    step("RemotePairing pair-verify", client.validate_pairing(record))
-        .await
-        .context(RecordRejected)?;
+    Ok(client)
+}
+
+pub(crate) async fn preflight(endpoint: RemoteAddress) -> Result<()> {
+    control(endpoint).await?;
+    Ok(())
+}
+
+fn verify_error(error: IdeviceError) -> anyhow::Error {
+    match error {
+        IdeviceError::RemotePairing(RemotePairingError::PairVerifyFailed) => {
+            anyhow::Error::new(error).context(RecordRejected)
+        }
+        error => anyhow::Error::new(error),
+    }
+}
+
+pub(crate) async fn open(endpoint: RemoteAddress, record: &mut RpPairingFile) -> Result<Tunnel> {
+    let t0 = Instant::now();
+    let mut client = control(endpoint).await?;
+    // step formats dependency errors for diagnostics, so carry only the typed
+    // rejection marker across that boundary; timeout and EOF stay transport errors.
+    let mut rejection = false;
+    let result = step("RemotePairing pair-verify", async {
+        client.validate_pairing(record).await.map_err(|error| {
+            let error = verify_error(error);
+            rejection = rejected(&error);
+            error
+        })
+    })
+    .await;
+    match result {
+        Err(error) if rejection => return Err(error.context(RecordRejected)),
+        result => result?,
+    }
     let listener = step("RemotePairing createListener", client.create_tcp_listener()).await?;
     let stream = step(
         "RemotePairing tunnel connect",
-        TcpStream::connect(address.socket_addr(listener)),
+        TcpStream::connect(endpoint.address.socket_addr(listener)),
     )
     .await?;
     let tunnel = step(
@@ -125,7 +146,7 @@ pub(crate) async fn open(address: WifiAddress, record: &mut RpPairingFile) -> Re
     Ok(tunnel)
 }
 
-pub(crate) async fn open_verified(udid: &str, address: WifiAddress) -> Result<Tunnel> {
+pub(crate) async fn open_verified(udid: &str, address: RemoteAddress) -> Result<Tunnel> {
     let mut record = load_record(udid).await.context(
         "no RemotePairing record; run `iph connect --ip` once over USB or the same Wi-Fi",
     )?;
@@ -162,6 +183,30 @@ pub(crate) fn identity(rsd: &RsdHandshake) -> Option<Identity> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn preflight_requires_a_remote_pairing_handshake_not_just_an_open_port() {
+        use idevice::remote_pairing::RpPairingSocketProvider;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = RemoteAddress {
+            address: "127.0.0.1".parse().unwrap(),
+            port: listener.local_addr().unwrap().port().try_into().unwrap(),
+        };
+        for valid in [true, false] {
+            let (probe, ()) = tokio::join!(preflight(endpoint), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut peer = RpPairingSocket::new_device(stream);
+                peer.recv_plain().await.unwrap();
+                let response = if valid {
+                    serde_json::json!({"response":{"_1":{"handshake":{"_0":{}}}}})
+                } else {
+                    serde_json::json!({"unrelated":"service"})
+                };
+                peer.send_plain(response, 0).await.unwrap();
+            });
+            assert_eq!(probe.is_ok(), valid);
+        }
+    }
+
     fn rsd(properties: &[(&str, &str)]) -> RsdHandshake {
         RsdHandshake {
             services: Default::default(),
@@ -176,12 +221,15 @@ mod tests {
 
     #[test]
     fn only_a_pair_verify_rejection_counts_as_a_stale_record() {
-        let verify: Result<()> = Err(anyhow::anyhow!("pairing rejected"));
-        let stale = verify.context(RecordRejected).context("open").unwrap_err();
+        let stale = verify_error(RemotePairingError::PairVerifyFailed.into()).context("open");
         assert!(rejected(&stale));
-        assert!(!rejected(
-            &anyhow::anyhow!("connection refused").context("open")
-        ));
+        for error in [
+            IdeviceError::Socket(std::io::ErrorKind::TimedOut.into()),
+            IdeviceError::Socket(std::io::ErrorKind::UnexpectedEof.into()),
+            RemotePairingError::MalformedTlv.into(),
+        ] {
+            assert!(!rejected(&verify_error(error).context("open")));
+        }
     }
 
     #[test]
