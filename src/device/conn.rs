@@ -2,7 +2,8 @@
 //!
 //! lockdown (USB via usbmuxd, Wi-Fi via direct TCP) → CoreDeviceProxy → CDTunnel →
 //! software TCP stack → RSD. Nothing here needs root or a utun interface, and
-//! nothing depends on Xcode's own CoreDevice tunnel.
+//! nothing depends on Xcode's own CoreDevice tunnel. Where lockdown refuses
+//! the connection (a VPN), RemotePairing builds the same tunnel (`remote`).
 
 use std::{future::Future, net::IpAddr, time::Duration, time::Instant};
 
@@ -13,6 +14,7 @@ use idevice::{
     heartbeat::HeartbeatClient,
     provider::{IdeviceProvider, TcpProvider},
     rsd::RsdHandshake,
+    tunnel::TunnelInfo,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice},
 };
 
@@ -20,6 +22,7 @@ use super::{
     address::{self, WifiAddress},
     discovery::{self, Discovery},
     identity::{self, Identity},
+    remote,
 };
 use crate::tcp::{adapter::Adapter, handle::AdapterHandle};
 use crate::{events, paths};
@@ -161,6 +164,15 @@ impl Heartbeat {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.0.is_finished()
+    }
+
+    /// Keep a connection the tunnel depends on open for as long as the
+    /// tunnel lives: the RemotePairing control channel has no heartbeat.
+    pub(crate) fn hold<T: Send + 'static>(value: T) -> Self {
+        Self(tokio::spawn(async move {
+            let _value = value;
+            std::future::pending::<()>().await
+        }))
     }
 
     fn keep(mut client: HeartbeatClient, mut interval: u64) -> Self {
@@ -408,7 +420,7 @@ impl Drop for Tunnel {
     }
 }
 
-async fn step<T, E: std::fmt::Debug>(
+pub(crate) async fn step<T, E: std::fmt::Debug>(
     what: &str,
     fut: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
@@ -422,14 +434,40 @@ fn t0_stamp() -> u128 {
         .unwrap_or(0)
 }
 
-/// Open the userspace tunnel and read the RSD service list.
+/// Race verified RemotePairing against lockdown so a stale LAN address never
+/// delays a working VPN route. Only connection establishment is raced.
 pub async fn open_tunnel(udid: &str) -> Result<Tunnel> {
-    with_discovery(udid, discovery::read().await, |mut route| async move {
-        let mut tunnel = open_tunnel_with_provider(&*route.provider, &route.connection).await?;
-        tunnel.heartbeat = route.heartbeat.take();
-        Ok(tunnel)
-    })
-    .await
+    let lockdown = Box::pin(async {
+        with_discovery(udid, discovery::read().await, |mut route| async move {
+            let mut tunnel = open_tunnel_with_provider(&*route.provider, &route.connection).await?;
+            tunnel.heartbeat = route.heartbeat.take();
+            Ok(tunnel)
+        })
+        .await
+    });
+    match address::cached_remote(udid) {
+        Some(endpoint) => {
+            first_tunnel(lockdown, Box::pin(remote::open_verified(udid, endpoint))).await
+        }
+        None => lockdown.await,
+    }
+}
+
+async fn first_tunnel<T>(
+    lockdown: impl Future<Output = Result<T>>,
+    remote: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(lockdown, remote);
+    tokio::select! {
+        result = &mut lockdown => match result {
+            Ok(tunnel) => Ok(tunnel),
+            Err(error) => remote.await.map_err(|other| anyhow::anyhow!("lockdown: {error:#}; RemotePairing: {other:#}")),
+        },
+        result = &mut remote => match result {
+            Ok(tunnel) => Ok(tunnel),
+            Err(error) => lockdown.await.map_err(|other| anyhow::anyhow!("lockdown: {other:#}; RemotePairing: {error:#}")),
+        },
+    }
 }
 
 /// Test each transport independently, including Wi-Fi while USB is present.
@@ -440,6 +478,16 @@ pub async fn open_tunnel_with_provider(
     let t0 = Instant::now();
     let proxy = step("CoreDeviceProxy", CoreDeviceProxy::connect(provider)).await?;
     let info = proxy.tunnel_info().clone();
+    finish_tunnel(proxy.into_tunnel().into_inner(), &info, connection, t0).await
+}
+
+/// Run the software TCP stack over a CDTunnel stream and read the RSD list.
+pub(crate) async fn finish_tunnel(
+    stream: impl crate::tcp::ReadWrite + 'static,
+    info: &TunnelInfo,
+    connection: &str,
+    t0: Instant,
+) -> Result<Tunnel> {
     let rsd_port = info.server_rsd_port;
     let ours: IpAddr = info
         .client_address
@@ -449,7 +497,7 @@ pub async fn open_tunnel_with_provider(
         .server_address
         .parse()
         .context("tunnel server address")?;
-    let mut adapter = Adapter::new(Box::new(proxy.into_tunnel().into_inner()), ours, theirs);
+    let mut adapter = Adapter::new(Box::new(stream), ours, theirs);
     // Room for the IPv6 and TCP headers.
     adapter.set_mss((info.mtu as usize).saturating_sub(60));
     // `IPH_PCAP=<folder>`: every packet of this tunnel, for Wireshark. Holds
@@ -478,6 +526,51 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+
+    #[tokio::test]
+    async fn working_vpn_does_not_wait_for_a_stalled_lockdown_route() {
+        let tunnel = tokio::time::timeout(
+            Duration::from_secs(1),
+            first_tunnel(std::future::pending::<Result<&str>>(), async { Ok("vpn") }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tunnel, "vpn");
+    }
+
+    #[tokio::test]
+    async fn one_failed_route_does_not_hide_the_other_and_both_errors_survive() {
+        for remote_fails in [true, false] {
+            let result = first_tunnel(
+                async {
+                    if remote_fails {
+                        Ok("lockdown")
+                    } else {
+                        bail!("lockdown refused")
+                    }
+                },
+                async {
+                    if remote_fails {
+                        bail!("remote refused")
+                    } else {
+                        Ok("remote")
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, if remote_fails { "lockdown" } else { "remote" });
+        }
+        let error = first_tunnel(
+            async { Err::<(), _>(anyhow::anyhow!("lockdown refused")) },
+            async { Err::<(), _>(anyhow::anyhow!("remote refused")) },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("lockdown refused") && error.contains("remote refused"));
+    }
 
     fn discovered(
         udid: &str,
@@ -663,7 +756,10 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                    assert_eq!(session.tunnel.as_ref().unwrap().closed(), Some("heartbeat ended"));
+                    assert_eq!(
+                        session.tunnel.as_ref().unwrap().closed(),
+                        Some("heartbeat ended")
+                    );
                     session.refresh_connection();
                     assert!(session.tunnel.is_none());
                     assert!(session.connection().is_none());

@@ -2,7 +2,6 @@
 
 use std::{
     fmt,
-    io::Write,
     net::{IpAddr, SocketAddr, SocketAddrV6},
     path::Path,
     str::FromStr,
@@ -82,11 +81,61 @@ pub(crate) fn valid_udid(udid: &str) -> bool {
         && udid.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
+/// Which check verified a saved address. Lockdown addresses (`.addr`) also
+/// come from discovery; RemotePairing addresses (`.remote`) only from
+/// `iph connect`, so a home Wi-Fi address found later never replaces a VPN one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verified {
+    Lockdown,
+    RemotePairing(u16),
+}
+
+impl Verified {
+    fn file(self, udid: &str) -> String {
+        match self {
+            Self::Lockdown => format!("{udid}.addr"),
+            Self::RemotePairing(_) => format!("{udid}.remote"),
+        }
+    }
+}
+
 pub(crate) fn cached(udid: &str) -> Option<WifiAddress> {
     if !valid_udid(udid) {
         return None;
     }
-    std::fs::read_to_string(paths::state_dir().join(format!("{udid}.addr")))
+    std::fs::read_to_string(paths::state_dir().join(Verified::Lockdown.file(udid)))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RemoteAddress {
+    pub address: WifiAddress,
+    pub port: std::num::NonZeroU16,
+}
+
+impl FromStr for RemoteAddress {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        // Older registrations stored just the IP and always used 49152.
+        match serde_json::from_str(value) {
+            Ok(endpoint) => Ok(endpoint),
+            Err(_) => Ok(Self {
+                address: value.trim().parse()?,
+                port: 49152.try_into()?,
+            }),
+        }
+    }
+}
+
+pub(crate) fn cached_remote(udid: &str) -> Option<RemoteAddress> {
+    if !valid_udid(udid) {
+        return None;
+    }
+    std::fs::read_to_string(paths::state_dir().join(Verified::RemotePairing(49152).file(udid)))
         .ok()?
         .trim()
         .parse()
@@ -95,27 +144,29 @@ pub(crate) fn cached(udid: &str) -> Option<WifiAddress> {
 
 /// Atomic replacement is shared by manual registration and verified discovery.
 pub(crate) fn save(state: &Path, udid: &str, address: WifiAddress) -> std::io::Result<()> {
+    save_as(state, udid, Verified::Lockdown, address)
+}
+
+pub(crate) fn save_as(
+    state: &Path,
+    udid: &str,
+    by: Verified,
+    address: WifiAddress,
+) -> std::io::Result<()> {
     if !valid_udid(udid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid UDID",
         ));
     }
-    paths::ensure_private_dir(state)?;
-    let temporary = state.join(format!("{udid}.addr.{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = paths::private_file()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(address.to_string().as_bytes())?;
-        drop(file);
-        std::fs::rename(&temporary, state.join(format!("{udid}.addr")))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    let value = match by {
+        Verified::Lockdown => address.to_string(),
+        Verified::RemotePairing(port) => serde_json::to_string(&RemoteAddress {
+            address,
+            port: port.try_into().map_err(std::io::Error::other)?,
+        })?,
+    };
+    paths::write_private_atomic(state, &by.file(udid), value.as_bytes())
 }
 
 #[cfg(test)]
@@ -152,5 +203,27 @@ mod tests {
         ] {
             assert!(value.parse::<WifiAddress>().is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn remote_endpoint_preserves_port_and_migrates_old_address_files() {
+        let old: RemoteAddress = "192.0.2.1".parse().unwrap();
+        assert_eq!(old.port.get(), 49152);
+        let endpoint: RemoteAddress =
+            r#"{"address":"fe80::1234%12","port":55744}"#.parse().unwrap();
+        assert_eq!(endpoint.port.get(), 55744);
+        assert_eq!(
+            endpoint
+                .address
+                .socket_addr(endpoint.port.get())
+                .to_string(),
+            "[fe80::1234%12]:55744"
+        );
+        assert_eq!(
+            serde_json::from_str::<RemoteAddress>(&serde_json::to_string(&endpoint).unwrap())
+                .unwrap(),
+            endpoint
+        );
+        assert!(r#"{"address":"192.0.2.1","port":0}"#.parse::<RemoteAddress>().is_err());
     }
 }

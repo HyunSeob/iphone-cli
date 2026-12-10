@@ -34,6 +34,7 @@ idevice = { version = "=0.1.68", features = [
   "tss",
   "heartbeat",
   "syslog_relay",
+  "remote_pairing",
 ] }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
@@ -46,6 +47,7 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
 futures-util = "0.3"
+mdns-sd = "0.22.1"
 libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
