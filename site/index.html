@@ -298,12 +298,43 @@
       border-radius: 8px;
       background: #f3f4f6;
       color: #090a0f;
+      white-space: nowrap;
       transition: transform 0.15s, background 0.15s, box-shadow 0.15s;
     }
     .nav-gh:hover {
       background: #ffffff;
       transform: translateY(-1px);
       box-shadow: 0 6px 20px rgba(255, 255, 255, 0.12);
+    }
+    .gh-stars {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.26rem;
+      margin-left: 0.12rem;
+      padding-left: 0.52rem;
+      border-left: 1px solid rgba(9, 10, 15, 0.16);
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+      color: #1f2430;
+    }
+    .gh-stars[hidden] { display: none; }
+    .gh-stars.fade-in {
+      animation: ghStarIn 0.26s var(--ease-out) both;
+    }
+    .gh-star-icon {
+      color: #d97706;
+      flex-shrink: 0;
+      transition: transform 0.2s var(--ease-out);
+    }
+    .nav-gh:hover .gh-star-icon {
+      transform: scale(1.12) rotate(-8deg);
+    }
+    @keyframes ghStarIn {
+      from { opacity: 0; transform: translateX(-3px); }
+      to { opacity: 1; transform: translateX(0); }
     }
 
     /* Container */
@@ -1009,6 +1040,11 @@
       .nowrap { white-space: normal; }
     }
 
+    @media (max-width: 520px) {
+      .nav { padding: 0.75rem 1rem; }
+      .brand-sub { display: none; }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         animation: none !important;
@@ -1034,9 +1070,13 @@
       </div>
       <div class="nav-actions">
         <a class="pill-link" href="./llms.txt">llms.txt</a>
-        <a class="nav-gh" href="https://github.com/HyunSeob/iphone-cli">
+        <a class="nav-gh" id="nav-gh" href="https://github.com/HyunSeob/iphone-cli">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.24 2.75.12 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.07.78 2.15v3.19c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
-          GitHub
+          <span>GitHub</span>
+          <span class="gh-stars" id="gh-stars" hidden>
+            <svg class="gh-star-icon" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.4l2.92 5.92 6.53.95-4.73 4.6 1.12 6.5L12 17.3l-5.84 3.07 1.12-6.5-4.73-4.6 6.53-.95L12 2.4z"/></svg>
+            <span id="gh-star-count"></span>
+          </span>
         </a>
       </div>
     </nav>
@@ -1589,6 +1629,80 @@ iph mcp --tools read,find,script</pre>
         sections.forEach((sec) => spyObs.observe(sec));
       } else {
         reveals.forEach((el) => el.classList.add("visible"));
+      }
+
+      // 5. Live GitHub star count (direct API + localStorage TTL cache + ETag)
+      const ghLink = document.getElementById("nav-gh");
+      const ghStars = document.getElementById("gh-stars");
+      const ghStarCount = document.getElementById("gh-star-count");
+      if (ghLink && ghStars && ghStarCount) {
+        const REPO_API = "https://api.github.com/repos/HyunSeob/iphone-cli";
+        const CACHE_KEY = "iph:gh-stars:v1";
+        const CACHE_TTL_MS = 5 * 60 * 1000;
+
+        const formatStars = (n) => {
+          if (n >= 10000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+          return n.toLocaleString("en-US");
+        };
+
+        const renderStars = (count, animate) => {
+          const exact = count.toLocaleString("en-US");
+          const wasHidden = ghStars.hidden;
+          ghStarCount.textContent = formatStars(count);
+          ghStars.title = exact + " stars on GitHub";
+          ghLink.setAttribute("aria-label", "GitHub repository (" + exact + " stars)");
+          if (wasHidden) {
+            ghStars.hidden = false;
+            if (animate) ghStars.classList.add("fade-in");
+          }
+        };
+
+        const readCache = () => {
+          try {
+            const raw = localStorage.getItem(CACHE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (typeof parsed.count === "number" && Number.isFinite(parsed.count) && parsed.count >= 0) {
+              return parsed;
+            }
+          } catch (_) {}
+          return null;
+        };
+
+        const writeCache = (entry) => {
+          try {
+            localStorage.setItem(CACHE_KEY, JSON.stringify(entry));
+          } catch (_) {}
+        };
+
+        const cached = readCache();
+        if (cached) renderStars(cached.count, false);
+
+        const isFresh = cached && typeof cached.fetchedAt === "number" && (Date.now() - cached.fetchedAt) < CACHE_TTL_MS;
+        if (!isFresh) {
+          const headers = { Accept: "application/vnd.github+json" };
+          if (cached && typeof cached.etag === "string" && cached.etag) {
+            headers["If-None-Match"] = cached.etag;
+          }
+          fetch(REPO_API, { headers, cache: "no-store" })
+            .then((res) => {
+              if (res.status === 304 && cached) {
+                writeCache({ count: cached.count, etag: cached.etag, fetchedAt: Date.now() });
+                return null;
+              }
+              if (!res.ok) return null;
+              const etag = res.headers.get("ETag") || (cached && cached.etag) || null;
+              return res.json().then((data) => ({ data, etag }));
+            })
+            .then((result) => {
+              if (!result || !result.data) return;
+              const count = result.data.stargazers_count;
+              if (typeof count !== "number" || !Number.isFinite(count) || count < 0) return;
+              writeCache({ count, etag: result.etag, fetchedAt: Date.now() });
+              renderStars(count, !cached);
+            })
+            .catch(() => {});
+        }
       }
     })();
   </script>
