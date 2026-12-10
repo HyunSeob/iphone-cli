@@ -434,8 +434,14 @@ fn t0_stamp() -> u128 {
         .unwrap_or(0)
 }
 
+/// How long a RemotePairing tunnel that is ready first waits for lockdown.
+/// Lockdown over Wi-Fi measured 1.9–2.6 s to a ready tunnel, USB less.
+const LOCKDOWN_GRACE: Duration = Duration::from_secs(4);
+
 /// Race verified RemotePairing against lockdown so a stale LAN address never
-/// delays a working VPN route. Only connection establishment is raced.
+/// delays a working VPN route for long. Only connection establishment is
+/// raced. Lockdown is preferred while it is still within `LOCKDOWN_GRACE`:
+/// it carries the heartbeat and is the route `doctor` and DDI use.
 pub async fn open_tunnel(udid: &str) -> Result<Tunnel> {
     let lockdown = Box::pin(async {
         with_discovery(udid, discovery::read().await, |mut route| async move {
@@ -447,16 +453,25 @@ pub async fn open_tunnel(udid: &str) -> Result<Tunnel> {
     });
     match address::cached_remote(udid) {
         Some(endpoint) => {
-            first_tunnel(lockdown, Box::pin(remote::open_verified(udid, endpoint))).await
+            first_tunnel(
+                lockdown,
+                Box::pin(remote::open_verified(udid, endpoint)),
+                LOCKDOWN_GRACE,
+            )
+            .await
         }
         None => lockdown.await,
     }
 }
 
+/// Lockdown wins whenever it is ready within `grace` of the start; after
+/// that, or once lockdown has failed, the first working route wins.
 async fn first_tunnel<T>(
     lockdown: impl Future<Output = Result<T>>,
     remote: impl Future<Output = Result<T>>,
+    grace: Duration,
 ) -> Result<T> {
+    let deadline = tokio::time::Instant::now() + grace;
     tokio::pin!(lockdown, remote);
     tokio::select! {
         result = &mut lockdown => match result {
@@ -464,7 +479,11 @@ async fn first_tunnel<T>(
             Err(error) => remote.await.map_err(|other| anyhow::anyhow!("lockdown: {error:#}; RemotePairing: {other:#}")),
         },
         result = &mut remote => match result {
-            Ok(tunnel) => Ok(tunnel),
+            // Dropping the unused RemotePairing tunnel closes it.
+            Ok(tunnel) => match tokio::time::timeout_at(deadline, &mut lockdown).await {
+                Ok(Ok(preferred)) => Ok(preferred),
+                _ => Ok(tunnel),
+            },
             Err(error) => lockdown.await.map_err(|other| anyhow::anyhow!("lockdown: {other:#}; RemotePairing: {error:#}")),
         },
     }
@@ -527,16 +546,59 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn working_vpn_does_not_wait_for_a_stalled_lockdown_route() {
-        let tunnel = tokio::time::timeout(
-            Duration::from_secs(1),
-            first_tunnel(std::future::pending::<Result<&str>>(), async { Ok("vpn") }),
+    const GRACE: Duration = Duration::from_secs(4);
+
+    async fn after<T>(secs: u64, value: Result<T>) -> Result<T> {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        value
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lockdown_route_delays_a_working_vpn_by_the_grace_at_most() {
+        let start = tokio::time::Instant::now();
+        let tunnel = first_tunnel(
+            std::future::pending::<Result<&str>>(),
+            async { Ok("vpn") },
+            GRACE,
         )
         .await
-        .unwrap()
         .unwrap();
         assert_eq!(tunnel, "vpn");
+        assert_eq!(start.elapsed(), GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lockdown_ready_within_the_grace_wins_over_a_faster_vpn() {
+        let start = tokio::time::Instant::now();
+        let tunnel = first_tunnel(after(2, Ok("lockdown")), after(0, Ok("vpn")), GRACE)
+            .await
+            .unwrap();
+        assert_eq!(tunnel, "lockdown");
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vpn_ready_after_the_grace_does_not_wait_for_lockdown() {
+        let start = tokio::time::Instant::now();
+        let tunnel = first_tunnel(after(20, Ok("lockdown")), after(6, Ok("vpn")), GRACE)
+            .await
+            .unwrap();
+        assert_eq!(tunnel, "vpn");
+        assert_eq!(start.elapsed(), Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_lockdown_route_does_not_hold_the_vpn_back() {
+        let start = tokio::time::Instant::now();
+        let tunnel = first_tunnel(
+            after(1, Err(anyhow::anyhow!("refused"))),
+            after(0, Ok("vpn")),
+            GRACE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tunnel, "vpn");
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -557,6 +619,7 @@ mod tests {
                         Ok("remote")
                     }
                 },
+                GRACE,
             )
             .await
             .unwrap();
@@ -565,6 +628,7 @@ mod tests {
         let error = first_tunnel(
             async { Err::<(), _>(anyhow::anyhow!("lockdown refused")) },
             async { Err::<(), _>(anyhow::anyhow!("remote refused")) },
+            GRACE,
         )
         .await
         .unwrap_err()
