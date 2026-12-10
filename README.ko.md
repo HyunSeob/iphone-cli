@@ -141,7 +141,7 @@ iph --udid <UDID> read
 
 Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선택한 UDID의 저장 주소를 공유하며, IP가 바뀌면 다시 등록하세요. [직접 연결 상세](docs/onboarding.md#ip-직접-연결).
 
-**VPN(Tailscale·WireGuard) 너머.** 폰은 VPN으로 들어온 lockdown 연결을 끊으므로, 이런 주소는 `connect`가 RemotePairing으로 확인합니다. 폰에 USB나 신뢰된 같은 Wi-Fi의 lockdown으로 접근할 수 있을 때 VPN 주소로 한 번 실행하세요. Bonjour에서 RemotePairing 포트를 읽고, 입력한 주소와 포트가 응답하는지 확인한 다음 확인 창 없이 짝짓고 LAN 주소와 별도로 주소·포트를 저장합니다. Bonjour 탐색은 같은 LAN이 필요하며, 그렇지 않으면 등록할 때 `IPH_REMOTE_PAIRING_PORT`를 직접 지정하세요. 이후 데몬은 저장된 포트를 씁니다. 명령은 RemotePairing과 USB·Wi-Fi 연결을 동시에 시도하므로 낡은 LAN 주소 때문에 VPN 연결이 늦어지지 않습니다. 폰은 어떤 Wi-Fi(핫스팟 포함)에든 붙어 있어야 하며, 시험에서는 셀룰러만으로는 두 서비스 모두 연결을 받지 않았습니다.
+**VPN(Tailscale·WireGuard) 너머.** 폰은 VPN으로 들어온 lockdown 연결을 끊으므로, 이런 주소는 `connect`가 RemotePairing으로 확인합니다. 폰에 USB나 신뢰된 같은 Wi-Fi의 lockdown으로 접근할 수 있을 때 VPN 주소로 한 번 실행하세요. Bonjour에서 RemotePairing 포트를 읽고, 입력한 주소와 포트가 응답하는지 확인한 다음 확인 창 없이 짝짓고 LAN 주소와 별도로 주소·포트를 저장합니다. Bonjour 탐색은 같은 LAN이 필요하며, 그렇지 않으면 흔히 쓰이는 49152 포트를 시도하고, 다른 포트는 등록할 때 `IPH_REMOTE_PAIRING_PORT`로 지정하세요. 이후 데몬은 저장된 포트를 씁니다. 명령은 USB·Wi-Fi와 등록된 RemotePairing 연결을 함께 시도하되, USB·Wi-Fi가 4초 안에 준비되면 그쪽을 씁니다. 그래서 낡은 LAN 주소가 VPN 연결을 늦추는 시간은 최대 4초입니다. 폰은 어떤 Wi-Fi(핫스팟 포함)에든 붙어 있어야 하며, 시험에서는 셀룰러만으로는 두 서비스 모두 연결을 받지 않았습니다.
 
 ## 명령
 

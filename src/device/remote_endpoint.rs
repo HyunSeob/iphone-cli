@@ -1,6 +1,6 @@
 //! Find RemotePairing's advertised port while the phone is still on the LAN.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, future::Future, num::NonZeroU16, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -10,6 +10,19 @@ use super::{
     address::{self, RemoteAddress, WifiAddress},
     remote,
 };
+
+const COMMON_PORT: NonZeroU16 = NonZeroU16::new(49152).unwrap();
+
+/// mdns-sd's thread runs until it is told to exit, so stop it on every path,
+/// including a cancelled `connect`. A failed stop request changes nothing
+/// about the endpoint already found.
+struct Browser(ServiceDaemon);
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
 
 pub(crate) async fn discover(udid: &str, address: WifiAddress) -> Result<RemoteAddress> {
     if let Ok(value) = std::env::var("IPH_REMOTE_PAIRING_PORT") {
@@ -26,11 +39,22 @@ pub(crate) async fn discover(udid: &str, address: WifiAddress) -> Result<RemoteA
             return Ok(endpoint);
         }
     }
-    let daemon = ServiceDaemon::new()?;
+    let daemon = Browser(ServiceDaemon::new()?);
     let result = async {
-        let receiver = daemon.browse("_remotepairing._tcp.local.")?;
+        let receiver = daemon.0.browse("_remotepairing._tcp.local.")?;
         let mut tried = BTreeSet::new();
         let mut probes = FuturesUnordered::new();
+        // Most phones listen on the first dynamic port. Try it alongside
+        // Bonjour, which finds nothing when the phone is on another network.
+        tried.insert(COMMON_PORT.get());
+        let common = RemoteAddress {
+            address,
+            port: COMMON_PORT,
+        };
+        probes.push(
+            Box::pin(async move { remote::preflight(common).await.map(|()| common) })
+                as std::pin::Pin<Box<dyn Future<Output = Result<RemoteAddress>> + Send>>,
+        );
         loop {
             tokio::select! {
                 event = receiver.recv_async() => {
@@ -41,9 +65,9 @@ pub(crate) async fn discover(udid: &str, address: WifiAddress) -> Result<RemoteA
                         let endpoint = RemoteAddress { address, port };
                         // Bonjour's instance ID is not the lockdown UDID. Check
                         // ports on the requested address, never another peer.
-                        probes.push(async move {
+                        probes.push(Box::pin(async move {
                             remote::preflight(endpoint).await.map(|()| endpoint)
-                        });
+                        }));
                     }
                 },
                 Some(result) = probes.next(), if !probes.is_empty() => {
@@ -55,7 +79,7 @@ pub(crate) async fn discover(udid: &str, address: WifiAddress) -> Result<RemoteA
         }
     };
     let found = tokio::time::timeout(Duration::from_secs(6), result).await;
-    daemon.shutdown()?;
+    drop(daemon);
     match found {
         Ok(result) => result,
         Err(_) => bail!(
