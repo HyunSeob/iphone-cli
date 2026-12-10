@@ -13,9 +13,9 @@
 ## Scope & Requirements
 
 - **Host OS:** macOS (Apple Silicon & Intel universal binary), Windows 10/11 (x64)
-- **Device:** Real physical iPhone running **iOS 27 or later**. Touch and text input use Apple's screen-sharing service (`com.apple.coredevice.displayservice`), introduced in iOS 27; input is not expected to work on iOS 26 or earlier.
-- **Connection:** USB or the same LAN/Wi-Fi (host computer may use Ethernet; supports direct IP registration via `iph --udid <UDID> connect --ip <IP>` when mDNS/Bonjour discovery fails).
-- **Out of Scope:** iOS Simulators, Android devices, Linux hosts, landscape orientation.
+- **Device:** Real physical iPhone running **iOS 27 or later** (verified across multiple iPhone models on iOS 27.0.1–27.2.1; see https://github.com/HyunSeob/iphone-cli/blob/main/docs/tested-devices.md). Touch and text input use Apple's screen-sharing service (`com.apple.coredevice.displayservice`), introduced in iOS 27; input is not expected to work on iOS 26 or earlier.
+- **Connection:** USB, the same LAN/Wi-Fi (host computer may use Ethernet; supports direct IP registration via `iph --udid <UDID> connect --ip <IP>` when mDNS/Bonjour discovery fails), or a VPN such as Tailscale via RemotePairing.
+- **Out of Scope:** iOS Simulators, Android devices, Linux hosts, landscape orientation on single-display phones.
 
 ---
 

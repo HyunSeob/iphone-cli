@@ -8,8 +8,8 @@
 - Package (crates.io): https://crates.io/crates/iphone-cli (`cargo install iphone-cli`, binary name: `iph`)
 - License: MIT
 - Host OS: macOS (Apple Silicon & Intel universal binary), Windows 10/11 (x64)
-- Target Device: Real physical iPhone running iOS 27 or later over USB or same LAN/Wi-Fi (does not rely on macOS iPhone Mirroring; works in the EU and on Windows)
-- Out of Scope: iOS Simulators, Android, Linux hosts, landscape orientation
+- Target Device: Real physical iPhone running iOS 27 or later over USB, same LAN/Wi-Fi, or VPN (does not rely on macOS iPhone Mirroring; works in the EU and on Windows)
+- Out of Scope: iOS Simulators, Android, Linux hosts, landscape orientation on single-display phones
 - Core Differentiators:
   - Reads Apple's native accessibility tree (`axAuditDaemon.remoteAXService`) as structured JSON instead of OCR/screenshots
   - Sends touch/keyboard input directly via iOS 27 CoreDevice services (`displayservice` + `universalhid`) with no Xcode or WebDriverAgent
@@ -30,6 +30,7 @@
 - [Project Landing Page](https://hyunseob.github.io/iphone-cli/): Overview, alternative comparison table, and FAQ
 - [README (English)](https://github.com/HyunSeob/iphone-cli/blob/main/README.md): Full user and developer documentation
 - [README (Korean)](https://github.com/HyunSeob/iphone-cli/blob/main/README.ko.md): Korean documentation
+- [Tested Devices](https://github.com/HyunSeob/iphone-cli/blob/main/docs/tested-devices.md): Physical iPhone models, iOS versions, hosts, and transports verified so far
 - [Agent Skill (`SKILL.md`)](https://github.com/HyunSeob/iphone-cli/blob/main/skills/iph/SKILL.md): Operational guidance for AI agents driving a real iPhone
 - [Releases](https://github.com/HyunSeob/iphone-cli/releases): Prebuilt macOS universal and Windows x64 binaries
 - [docs.rs](https://docs.rs/iphone-cli): Rust crate documentation

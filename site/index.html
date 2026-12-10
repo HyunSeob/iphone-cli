@@ -35,7 +35,7 @@
         "alternateName": ["iphone-cli", "iph", "HyunSeob/iphone-cli"],
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS, Windows 10, Windows 11",
-        "softwareRequirements": "Real iPhone running iOS 27 or later (USB or same LAN/Wi-Fi)",
+        "softwareRequirements": "Real iPhone running iOS 27 or later (USB, same LAN/Wi-Fi, or VPN)",
         "description": "Single-binary Rust CLI and Model Context Protocol (MCP) server that lets AI agents read and operate any app on a real iPhone through Apple's native accessibility tree and HID services without Xcode, XCUITest, WebDriverAgent, code signing, or an on-device app.",
         "url": "https://hyunseob.github.io/iphone-cli/",
         "codeRepository": "https://github.com/HyunSeob/iphone-cli",
@@ -1431,7 +1431,7 @@ iph mcp --tools read,find,script</pre>
               <svg class="chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
             </summary>
             <div class="faq-body">
-              Real physical iPhones running <strong>iOS 27 or later</strong> over USB or the same LAN/Wi-Fi. Touch and keyboard input rely on <code class="inline-code">com.apple.coredevice.displayservice</code> introduced in iOS 27. iOS Simulators, Android devices, Linux hosts, and landscape orientation are currently out of scope.
+              Real physical iPhones running <strong>iOS 27 or later</strong> over USB, the same LAN/Wi-Fi, or a VPN (Tailscale/WireGuard via RemotePairing). Touch and keyboard input rely on <code class="inline-code">com.apple.coredevice.displayservice</code> introduced in iOS 27. iOS Simulators, Android devices, Linux hosts, and landscape orientation on single-display phones are currently out of scope. See <a href="https://github.com/HyunSeob/iphone-cli/blob/main/docs/tested-devices.md">tested devices</a>.
             </div>
           </details>
 

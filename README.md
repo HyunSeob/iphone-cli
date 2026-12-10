@@ -41,11 +41,9 @@ $ iph tap "General"
 | | |
 |---|---|
 | Host | macOS, Windows 10/11 (x64) |
-| Device | A real iPhone, **iOS 27 or later** (verified on **one iPhone 15 Pro Max with iOS 27.0.1** only, Korean interface). Touch and text input go through the phone's screen-sharing service (`com.apple.coredevice.displayservice`, new in iOS 27), so input is not expected to work on iOS 26 or earlier (not tried) |
-| Connection | USB or the same LAN (the computer may use Ethernet; verified over USB and Wi-Fi on Windows) |
-| Out of scope | Simulators, Android, Linux hosts, landscape |
-
-On Windows, `doctor`, reading, touch and scripts were checked with one iPhone19,4 on iOS 27.2 over USB.
+| Device | A real iPhone, **iOS 27 or later** (verified across multiple iPhone models on iOS 27.0.1–27.2.1; see [Tested devices](docs/tested-devices.md)). Touch and text input go through the phone's screen-sharing service (`com.apple.coredevice.displayservice`, new in iOS 27), so input is not expected to work on iOS 26 or earlier (not tried) |
+| Connection | USB, the same LAN (the computer may use Ethernet; verified over USB and Wi-Fi on macOS and Windows 11), or a VPN such as Tailscale via RemotePairing |
+| Out of scope | Simulators, Android, Linux hosts, landscape on single-display phones |
 
 ## Comparison with alternatives
 
@@ -407,7 +405,7 @@ A reading takes more than a second because of the phone: after a request it wait
 
 ## Known limits
 
-- Verified on one device. Other iOS versions may number the accessibility attributes differently (check with `iph read --raw`).
+- Tested across multiple iPhone models on iOS 27.0.1–27.2.1 ([Tested devices](docs/tested-devices.md)); other iOS versions may number the accessibility attributes differently (check with `iph read --raw`).
 - Apps whose screen keeps moving (animations, video) take longer to read.
 - Notification banners and system pop-ups are not in the app's tree. `iph dnd on` keeps most banners away, but not what comes through Do Not Disturb.
 - The screen-reading service can stop answering. iph attempts a restart at most every two minutes, except when the last screen was a system panel or a previous restart did not help. If Control Center cannot be read while recording, close it with `iph button home` or bring an app up with `iph launch`, then read again. See [recovery behavior](docs/how-it-works.md#6-연결과-화면-읽기-복구) (Korean).
@@ -417,7 +415,7 @@ A reading takes more than a second because of the phone: after a request it wait
 - `iph apps` shows the names the phone reports (usually English). Launch by bundle id to be sure.
 - `iph type` puts back the clipboard's text (or one image). **Content copied in an app (text from Notes, which comes with formatting) is not put back.** Reading it from the computer stalls the phone's clipboard for about a minute, so it is left unread and the clipboard is emptied after typing. The result says `clipboard_restored: false` with a `clipboard_note`.
 - Nothing works on a locked phone. Face ID and passcode prompts are never answered for you.
-- Mounting the developer disk image automatically is written but untested (the test phone already had it mounted).
+- Mounting the developer disk image automatically is written but untested (the tested phones already had it mounted).
 
 ## FAQ
 
@@ -443,7 +441,7 @@ Because iOS never confirms HID touch packets, every command separates `sent`, `v
 
 ### Does `iphone-cli` support iOS 26 or earlier, iOS Simulators, or Android?
 
-No. Touch and text input rely on `com.apple.coredevice.displayservice`, introduced in iOS 27. Simulators, Android, Linux hosts, and landscape orientation are out of scope.
+No. Touch and text input rely on `com.apple.coredevice.displayservice`, introduced in iOS 27. Simulators, Android, Linux hosts, and landscape orientation on single-display phones are out of scope.
 
 ## How it is put together
 
