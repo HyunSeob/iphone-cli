@@ -108,6 +108,11 @@ pub struct Element {
     /// The phone's name for the element, to ask it about one attribute.
     #[serde(skip)]
     pub key: Option<ObjKey>,
+    /// pid of the application element this one was reached from, taken while
+    /// walking the whole tree (before elements off screen are left out). A web
+    /// view's elements have their web process's pid but the app's here.
+    #[serde(skip)]
+    pub app_pid: Option<i64>,
 }
 
 fn yes() -> bool {
@@ -236,17 +241,18 @@ impl Screen {
         let mut seen: HashSet<ObjKey> = HashSet::new();
         let mut used_ids: HashSet<String> = HashSet::new();
         // Depth-first from each application, in the phone's own child order.
-        let mut stack: Vec<(ObjKey, Option<String>, u32)> = dump
+        // (element, parent id, depth, pid of the application it hangs under)
+        let mut stack: Vec<(ObjKey, Option<String>, u32, Option<i64>)> = dump
             .applications
             .iter()
             .rev()
-            .map(|k| (*k, None, 0))
+            .map(|k| (*k, None, 0, Some(k.pid)))
             .collect();
         // Elements the phone described but no application reaches (rare).
         let mut orphans: Vec<ObjKey> = Vec::new();
 
         loop {
-            let Some((key, parent, depth)) = stack.pop() else {
+            let Some((key, parent, depth, app_pid)) = stack.pop() else {
                 if orphans.is_empty() {
                     orphans = dump
                         .order
@@ -258,7 +264,7 @@ impl Screen {
                         break;
                     }
                     for k in orphans.iter().rev() {
-                        stack.push((*k, None, 1));
+                        stack.push((*k, None, 1, None));
                     }
                     continue;
                 }
@@ -283,7 +289,7 @@ impl Screen {
                 id.push('x');
             }
             for child in children_of(raw, opts.include_offscreen).into_iter().rev() {
-                stack.push((child, Some(id.clone()), depth + 1));
+                stack.push((child, Some(id.clone()), depth + 1, app_pid));
             }
             if raw.is_application {
                 screen.apps.push(AppInfo {
@@ -326,6 +332,7 @@ impl Screen {
                 depth,
                 pid: key.pid,
                 key: Some(key),
+                app_pid,
                 on_screen,
                 raw: opts.raw.then(|| {
                     let mut m = serde_json::Map::new();
@@ -365,29 +372,14 @@ impl Screen {
             .collect()
     }
 
-    /// Whether `el` belongs to the app in front: it descends from that app's
-    /// application element. A web view's elements come from its own web
+    /// Whether `el` belongs to the app in front: it was reached from that
+    /// app's application element. A web view's elements come from its own web
     /// process, with another pid, but hang under the app (손택스, 2026-12-11).
-    /// An element reached from no application counts by its pid.
+    /// An element reached from no application counts by its own pid.
     pub fn in_front_app(&self, el: &Element) -> bool {
-        let Some(front) = self.apps.first() else {
-            return false;
-        };
-        let mut cur = el;
-        let mut steps = 0;
-        while let Some(parent) = cur.parent.as_deref() {
-            let Some(p) = self.by_id(parent) else { break };
-            cur = p;
-            steps += 1;
-            if steps > self.elements.len() {
-                break;
-            }
-        }
-        if cur.parent.is_none() && cur.role == "application" {
-            cur.pid == front.pid
-        } else {
-            el.pid == front.pid
-        }
+        self.apps
+            .first()
+            .is_some_and(|front| el.app_pid.unwrap_or(el.pid) == front.pid)
     }
 
     /// Keep only the app in front and what belongs to it.
@@ -611,6 +603,62 @@ mod tests {
             elements: elements.into(),
             order,
         }
+    }
+
+    /// An app whose web view content hangs under a container without a
+    /// frame, the content in another process.
+    #[test]
+    fn web_view_content_under_a_frameless_container_belongs_to_the_app() {
+        use crate::ax::dump::DumpKind;
+        let rect = |x: f64, y: f64, w: f64, h: f64| Ka::Obj {
+            class: "NSValue".into(),
+            fields: vec![("NS.rectval".into(), Ka::Str(format!("{{{{{x}, {y}}}, {{{w}, {h}}}}}")))],
+        };
+        let key = |pid: i64, object_id: u64| ObjKey { pid, object_id };
+        let child = |k: ObjKey| Ka::Obj {
+            class: "AXPTranslationObject".into(),
+            fields: vec![("pid".into(), Ka::Int(k.pid)), ("objectID".into(), Ka::UInt(k.object_id))],
+        };
+        let (app, container, button, other_app, other_button) =
+            (key(2637, 1), key(2637, 2), key(2638, 3), key(37, 1), key(37, 2));
+        let mut raw_app = RawElement { is_application: true, ..Default::default() };
+        raw_app.attrs.insert(attrs::FRAME, rect(0.0, 0.0, 430.0, 932.0));
+        raw_app.attrs.insert(attrs::LABEL, Ka::Str("국세청 홈택스".into()));
+        raw_app.attrs.insert(attrs::CHILDREN, Ka::Array(vec![child(container)]));
+        let mut raw_container = RawElement::default();
+        raw_container.attrs.insert(attrs::CHILDREN, Ka::Array(vec![child(button)]));
+        let mut raw_button = RawElement::default();
+        raw_button.attrs.insert(attrs::FRAME, rect(115.0, 820.0, 200.0, 45.0));
+        raw_button.attrs.insert(attrs::LABEL, Ka::Str("그만보기".into()));
+        let mut raw_other = RawElement { is_application: true, ..Default::default() };
+        raw_other.attrs.insert(attrs::FRAME, rect(0.0, 0.0, 430.0, 932.0));
+        raw_other.attrs.insert(attrs::CHILDREN, Ka::Array(vec![child(other_button)]));
+        let mut raw_other_button = RawElement::default();
+        raw_other_button.attrs.insert(attrs::FRAME, rect(0.0, 0.0, 50.0, 50.0));
+        raw_other_button.attrs.insert(attrs::LABEL, Ka::Str("Status".into()));
+        let elements = [
+            (app, raw_app),
+            (container, raw_container),
+            (button, raw_button),
+            (other_app, raw_other),
+            (other_button, raw_other_button),
+        ];
+        let order = elements.iter().map(|(k, _)| *k).collect();
+        let dump = Dump {
+            kind: DumpKind::Initial,
+            applications: vec![app, other_app],
+            elements: elements.into(),
+            order,
+        };
+        let mut screen = Screen::build(&dump, BuildOptions::default());
+        // The container has no frame and is left out; the button still names it.
+        assert!(screen.elements.iter().all(|e| e.key != Some(container)));
+        let button_el = labelled(&screen, "그만보기").expect("button read");
+        assert_eq!((button_el.pid, button_el.app_pid), (2638, Some(2637)));
+        assert!(screen.in_front_app(button_el));
+        screen.retain_front_app();
+        let labels: Vec<_> = screen.elements.iter().filter_map(|e| e.label.as_deref()).collect();
+        assert_eq!(labels, vec!["국세청 홈택스", "그만보기"]);
     }
 
     fn inner_rot270() -> ActiveDisplay {

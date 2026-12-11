@@ -590,10 +590,25 @@ impl Session {
         let opts = Self::build_opts(args.all, args.raw);
         let (mut seq, mut screen) = self.screen(fresh, full, opts).await?;
         let started = Instant::now();
-        while front_app_empty(&screen) && started.elapsed() < EMPTY_APP_WAIT {
+        while front_app_empty(&screen) {
+            // A reading that does not come back within the time left, or
+            // fails, leaves the one in hand as the answer. (Giving up on the
+            // wait is safe: the phone's accessibility daemon is only ended
+            // after a reading has gone unanswered far longer than this.)
+            let left = EMPTY_APP_WAIT.saturating_sub(started.elapsed() + EMPTY_APP_PAUSE);
+            if left.is_zero() {
+                break;
+            }
             trace(|| "read: the app in front shows nothing but itself, reading again".to_string());
             tokio::time::sleep(EMPTY_APP_PAUSE).await;
-            (seq, screen) = self.screen(Fresh::Force, full, opts).await?;
+            match tokio::time::timeout(left, self.screen(Fresh::Force, full, opts)).await {
+                Ok(Ok(next)) => (seq, screen) = next,
+                Ok(Err(e)) => {
+                    trace(|| format!("read: reading again failed ({}), keeping the first", e.code));
+                    break;
+                }
+                Err(_) => break,
+            }
         }
         let still_empty = front_app_empty(&screen).then(|| started.elapsed());
         if args.app {
@@ -1974,7 +1989,7 @@ mod empty_app_tests {
     #[test]
     fn a_web_view_under_the_app_counts_although_its_pid_differs() {
         let mut web = element(2638, "button");
-        web.parent = Some("2583application".into());
+        web.app_pid = Some(2583);
         let s = screen(app(2583, Some("국세청 홈택스")), vec![element(2583, "application"), web]);
         assert!(!front_app_empty(&s));
     }
@@ -1982,7 +1997,7 @@ mod empty_app_tests {
     #[test]
     fn retain_front_app_keeps_the_web_view_and_drops_other_apps() {
         let mut web = element(2638, "button");
-        web.parent = Some("2583application".into());
+        web.app_pid = Some(2583);
         let mut s = screen(
             app(2583, Some("국세청 홈택스")),
             vec![element(2583, "application"), web, element(37, "application"), element(37, "button")],

@@ -1700,6 +1700,7 @@ mod tests {
             on_screen: true,
             raw: None,
             key: None,
+            app_pid: None,
         };
         assert_eq!(take(&el, "value").as_deref(), Some("27.0.1"));
         assert_eq!(take(&el, "label").as_deref(), Some("iOS 버전, 27.0.1"));
