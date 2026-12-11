@@ -400,6 +400,7 @@ mod tests {
             on_screen: true,
             raw: None,
             key: None,
+            app_pid: None,
         }
     }
 

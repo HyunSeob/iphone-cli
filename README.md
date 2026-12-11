@@ -147,7 +147,7 @@ Every command prints JSON; add `--human` for people. The device is chosen by `--
 | `iph connect --ip <IP>` | Verify and save the selected paired phone's IP |
 | `iph devices` | Connected phones, iOS version, connection, readiness |
 | `iph setup` / `iph doctor` | Preparation and checks |
-| `iph read [--app] [--all] [--full] [--raw] [--max-age ms]` | Elements on screen. `--all` includes off-screen ones, `--full` adds identifiers (about 0.5 s more), `--raw` attaches every numbered attribute |
+| `iph read [--app] [--all] [--full] [--raw] [--max-age ms]` | Elements on screen. `--all` includes off-screen ones, `--full` adds identifiers (about 0.5 s more), `--raw` attaches every numbered attribute, `--app` keeps the app in front and what hangs under it, web view content from its web process included. When the app in front shows nothing but itself, it reads again for up to 3 s, then adds a `no_elements` warning |
 | `iph find <selector>` | Elements matching a selector |
 | `iph tap <selector \| x,y> [--long ms] [--double]` | Tap the middle of an element, or a point |
 | `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | Swipe. `--drag` slows to a stop before lifting, so nothing coasts |
