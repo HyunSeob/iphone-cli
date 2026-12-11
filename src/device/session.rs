@@ -73,6 +73,12 @@ pub fn reuse() -> Duration {
 /// request restarts the phone's wait, so this must be generous: answers took
 /// up to 5.8 s while a list was still settling.
 const ASK_AGAIN: Duration = Duration::from_millis(6500);
+/// A request left unanswered this long is taken as lost and made again.
+/// Asking sooner hurts: each request makes the phone abandon the tree it is
+/// building and start over, and a heavy screen takes longer than
+/// `ASK_AGAIN` to build (8.5 s for a Shopee Live stream on iOS 27.2.1), so
+/// asking on that rhythm never gets an answer.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(14);
 /// The phone's accessibility daemon is not ended more often than this.
 const AX_RESTART_GAP: Duration = Duration::from_secs(120);
@@ -560,10 +566,9 @@ impl Session {
                 None => {
                     // A connection that has not delivered yet already has its
                     // answer on the way; asking again would only delay it.
-                    let mut asked_at = if ax.latest().is_none() && ax.opened.elapsed() < ASK_AGAIN {
-                        Some(ax.opened)
-                    } else {
-                        ax.request().ok()
+                    let mut asked_at = match ax.pending_since() {
+                        Some(at) if at.elapsed() < ASK_AGAIN_AFTER => Some(at),
+                        _ => ax.request().ok(),
                     };
                     let mut got = None;
                     while let Some(at) = asked_at {
@@ -584,7 +589,10 @@ impl Session {
                         if ax.is_closed() || started.elapsed() >= READ_TIMEOUT {
                             break;
                         }
-                        asked_at = ax.request().ok();
+                        asked_at = match ax.pending_since() {
+                            Some(at) if at.elapsed() < ASK_AGAIN_AFTER => Some(at),
+                            _ => ax.request().ok(),
+                        };
                     }
                     got
                 }
