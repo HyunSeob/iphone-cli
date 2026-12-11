@@ -365,6 +365,42 @@ impl Screen {
             .collect()
     }
 
+    /// Whether `el` belongs to the app in front: it descends from that app's
+    /// application element. A web view's elements come from its own web
+    /// process, with another pid, but hang under the app (손택스, 2026-12-11).
+    /// An element reached from no application counts by its pid.
+    pub fn in_front_app(&self, el: &Element) -> bool {
+        let Some(front) = self.apps.first() else {
+            return false;
+        };
+        let mut cur = el;
+        let mut steps = 0;
+        while let Some(parent) = cur.parent.as_deref() {
+            let Some(p) = self.by_id(parent) else { break };
+            cur = p;
+            steps += 1;
+            if steps > self.elements.len() {
+                break;
+            }
+        }
+        if cur.parent.is_none() && cur.role == "application" {
+            cur.pid == front.pid
+        } else {
+            el.pid == front.pid
+        }
+    }
+
+    /// Keep only the app in front and what belongs to it.
+    pub fn retain_front_app(&mut self) {
+        let Some(front) = self.apps.first().map(|a| a.pid) else {
+            return;
+        };
+        let keep: Vec<bool> = self.elements.iter().map(|e| self.in_front_app(e)).collect();
+        let mut keep = keep.into_iter();
+        self.elements.retain(|_| keep.next().unwrap_or(false));
+        self.apps.retain(|a| a.pid == front);
+    }
+
     pub fn by_id(&self, id: &str) -> Option<&Element> {
         self.elements.iter().find(|e| e.id == id)
     }

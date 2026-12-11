@@ -384,6 +384,43 @@ fn display_warning(why: &str) -> Value {
     })
 }
 
+/// How long `read` keeps looking when the app in front shows nothing but
+/// itself. A web view fills its elements in from its own web process and may
+/// not have them yet right after it appears. (The empty 손택스 screen of
+/// 2026-12-11 was not that: `--app` dropped the web process's elements by
+/// pid. That a second look helps is not yet seen on a phone.)
+const EMPTY_APP_WAIT: Duration = Duration::from_secs(3);
+/// The pause between those readings.
+const EMPTY_APP_PAUSE: Duration = Duration::from_millis(500);
+
+/// Whether the app in front came with no element but the application itself.
+/// System screens (no app name) are left alone.
+fn front_app_empty(screen: &Screen) -> bool {
+    let Some(front) = screen.apps.first() else {
+        return false;
+    };
+    front.name.is_some()
+        && !screen
+            .elements
+            .iter()
+            .any(|e| e.role != "application" && screen.in_front_app(e))
+}
+
+/// What a reading says when the app in front still shows nothing but itself.
+fn empty_app_warning(waited: Duration) -> Value {
+    json!({
+        "code": "no_elements",
+        "message": format!(
+            "the app in front showed no elements besides itself, also after {:.1} s of reading again",
+            waited.as_secs_f64()
+        ),
+        "hint": t(
+            "웹뷰가 아직 내용을 채우는 중이거나, 화면이 그림·canvas라 접근성 정보가 없을 수 있습니다. 잠시 뒤 `iph read`로 다시 읽고, 그래도 비면 `iph screenshot`으로 보고 좌표로 누르세요.",
+            "A web view may still be filling in its content, or the screen is a picture or canvas without accessibility information. Read again with `iph read` in a moment; if it stays empty, look with `iph screenshot` and tap by point.",
+        ),
+    })
+}
+
 pub fn parse_target(v: &Value) -> Res<Target> {
     if let Some(obj) = v.as_object()
         && let (Some(x), Some(y)) = (
@@ -549,14 +586,19 @@ impl Session {
             Some(ms) => Fresh::MaxAge(Duration::from_millis(ms)),
             None => Fresh::Force,
         };
-        let (seq, mut screen) = self
-            .screen(fresh, args.full || args.raw, Self::build_opts(args.all, args.raw))
-            .await?;
-        if args.app
-            && let Some(front) = screen.apps.first().map(|a| a.pid) {
-                screen.elements.retain(|e| e.pid == front);
-                screen.apps.retain(|a| a.pid == front);
-            }
+        let full = args.full || args.raw;
+        let opts = Self::build_opts(args.all, args.raw);
+        let (mut seq, mut screen) = self.screen(fresh, full, opts).await?;
+        let started = Instant::now();
+        while front_app_empty(&screen) && started.elapsed() < EMPTY_APP_WAIT {
+            trace(|| "read: the app in front shows nothing but itself, reading again".to_string());
+            tokio::time::sleep(EMPTY_APP_PAUSE).await;
+            (seq, screen) = self.screen(Fresh::Force, full, opts).await?;
+        }
+        let still_empty = front_app_empty(&screen).then(|| started.elapsed());
+        if args.app {
+            screen.retain_front_app();
+        }
         let has_ids = screen.elements.iter().any(|e| e.identifier.is_some());
         let mut out = fields! {
             "screen": {"width": screen.width, "height": screen.height},
@@ -568,6 +610,8 @@ impl Session {
         };
         if let Some(why) = &screen.display_unknown {
             out.insert("warning".into(), display_warning(why));
+        } else if let Some(waited) = still_empty {
+            out.insert("warning".into(), empty_app_warning(waited));
         }
         Ok(out)
     }
@@ -1883,6 +1927,85 @@ mod type_tests {
         assert!(out["submit_sent"].is_null());
         assert_eq!(out["value_changed"], true);
         assert_eq!(out["clipboard_restored"], false);
+    }
+}
+
+#[cfg(test)]
+mod empty_app_tests {
+    use super::*;
+    use crate::ax::tree::AppInfo;
+
+    fn element(pid: i64, role: &str) -> Element {
+        serde_json::from_value(json!({"id": format!("{pid}{role}"), "role": role, "pid": pid})).unwrap()
+    }
+
+    fn screen(app: AppInfo, elements: Vec<Element>) -> Screen {
+        Screen { width: 430.0, height: 932.0, apps: vec![app], elements, display: None, display_unknown: None }
+    }
+
+    fn app(pid: i64, name: Option<&str>) -> AppInfo {
+        AppInfo { pid, name: name.map(String::from), bundle_id: None }
+    }
+
+    #[test]
+    fn an_app_with_only_its_application_element_is_empty() {
+        let s = screen(app(2583, Some("국세청 홈택스")), vec![element(2583, "application")]);
+        assert!(front_app_empty(&s));
+    }
+
+    #[test]
+    fn an_app_with_any_other_element_is_not_empty() {
+        let s = screen(
+            app(2583, Some("국세청 홈택스")),
+            vec![element(2583, "application"), element(2583, "link")],
+        );
+        assert!(!front_app_empty(&s));
+    }
+
+    #[test]
+    fn elements_of_another_process_do_not_count_for_the_app_in_front() {
+        let s = screen(
+            app(2583, Some("국세청 홈택스")),
+            vec![element(2583, "application"), element(37, "button")],
+        );
+        assert!(front_app_empty(&s));
+    }
+
+    #[test]
+    fn a_web_view_under_the_app_counts_although_its_pid_differs() {
+        let mut web = element(2638, "button");
+        web.parent = Some("2583application".into());
+        let s = screen(app(2583, Some("국세청 홈택스")), vec![element(2583, "application"), web]);
+        assert!(!front_app_empty(&s));
+    }
+
+    #[test]
+    fn retain_front_app_keeps_the_web_view_and_drops_other_apps() {
+        let mut web = element(2638, "button");
+        web.parent = Some("2583application".into());
+        let mut s = screen(
+            app(2583, Some("국세청 홈택스")),
+            vec![element(2583, "application"), web, element(37, "application"), element(37, "button")],
+        );
+        s.apps.push(app(37, None));
+        s.retain_front_app();
+        let pids: Vec<i64> = s.elements.iter().map(|e| e.pid).collect();
+        assert_eq!(pids, vec![2583, 2638]);
+        assert_eq!(s.apps.len(), 1);
+    }
+
+    #[test]
+    fn system_screens_are_left_alone() {
+        let s = screen(app(37, None), vec![element(37, "application")]);
+        assert!(!front_app_empty(&s));
+    }
+
+    #[test]
+    fn the_warning_says_how_long_it_looked_and_what_to_do() {
+        let w = empty_app_warning(Duration::from_millis(3200));
+        assert_eq!(w["code"], "no_elements");
+        assert!(w["message"].as_str().unwrap().contains("3.2 s"));
+        assert!(w["hint"].as_str().is_some_and(|h| !h.is_empty()));
     }
 }
 
