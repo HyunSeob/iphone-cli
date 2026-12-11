@@ -63,6 +63,8 @@ pub struct AxState {
     pub full: Option<Arc<Dump>>,
     /// Dumps that arrived without any element (seen during animations).
     pub empty: u64,
+    /// When the latest of them arrived: it ends the request it answers.
+    pub empty_at: Option<Instant>,
     pub closed: bool,
     /// Answers to `ask`, newest last, until the asker takes them.
     pub answers: std::collections::VecDeque<(Instant, Answer)>,
@@ -222,6 +224,14 @@ impl AxSub {
     /// The phone answers a request about 1.1 s after the *last* one it got:
     /// every new request restarts that wait, so asking again while an answer
     /// is on its way only delays it.
+    /// When the request still waiting for its answer went out. An empty dump
+    /// answers it too: the phone finished, with nothing to show.
+    pub fn pending_since(&self) -> Option<Instant> {
+        let s = self.state.lock().unwrap();
+        let at = s.asked_at.filter(|_| s.answer_due)?;
+        (!s.empty_at.is_some_and(|e| e >= at)).then_some(at)
+    }
+
     pub fn request(&self) -> Result<Instant> {
         self.cmd
             .send(Cmd::Subscribe)
@@ -381,7 +391,9 @@ async fn subscribe(dtx: &mut RemoteServerClient<Box<dyn idevice::ReadWrite>>) ->
 /// Store a dump. Returns false for dumps that carry nothing.
 fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
     if dump.elements.is_empty() || dump.applications.is_empty() {
-        state.lock().unwrap().empty += 1;
+        let mut s = state.lock().unwrap();
+        s.empty += 1;
+        s.empty_at = Some(arrived);
         return false;
     }
     match dump.kind {
