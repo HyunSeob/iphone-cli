@@ -1222,8 +1222,12 @@ impl Session {
 
     /// Move the content one step. "down" shows what is further down.
     async fn scroll_step(&mut self, direction: &str) -> Res<(bool, Option<Screen>)> {
+        self.scroll_step_at(direction, None).await
+    }
+
+    pub(crate) async fn scroll_step_at(&mut self, direction: &str, x: Option<f64>) -> Res<(bool, Option<Screen>)> {
         let (w, h) = self.screen_size().await?;
-        let cx = w / 2.0;
+        let cx = x.unwrap_or(w / 2.0);
         let (from, to) = match direction {
             "down" => ((cx, h * 0.68), (cx, h * 0.32)),
             "up" => ((cx, h * 0.32), (cx, h * 0.68)),
