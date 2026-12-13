@@ -318,7 +318,7 @@ fn wifi_check(
         return c.detail(detail.join("; "));
     }
     if connection == Some("wifi") && network == Ok(false) {
-        detail.push("direct IP route selected; reachability is checked by the required checks".into());
+        detail.push("Wi-Fi or VPN route selected independently of usbmuxd discovery".into());
         return c.status("info").detail(detail.join("; "));
     }
     c = c.status("warn").detail(detail.join("; "));
@@ -366,18 +366,41 @@ async fn check_wifi(udid: &str, connection: Option<&str>, fix: bool) -> Check {
     wifi_check(connection, state.as_ref(), network)
 }
 
-pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
-    let mut checks: Vec<Check> = Vec::new();
-    let skip = |name: &'static str, required: bool, why: &str| {
-        Check::new(name, required).status("skipped").detail(why.to_string())
-    };
+struct Transport {
+    connection: Option<String>,
+    facts: Option<LockdownFacts>,
+}
 
-    // 1. Pairing: the Mac holds a pairing record for this phone.
-    let paired = match conn::mux_connect().await {
-        Ok(mut mux) => with_timeout(mux.get_pair_record(&s.udid)).await.is_some_and(|r| r.is_ok()),
+impl Transport {
+    fn can_check_services(&self) -> bool {
+        self.connection.is_some() && self.facts.as_ref().and_then(|f| f.developer_mode) != Some(false)
+    }
+}
+
+async fn transport_checks(s: &mut Session, checks: &mut Vec<Check>) -> Transport {
+    let udid = s.udid.clone();
+    // Reuse the command tunnel. Opening a second Wi-Fi heartbeat can kill
+    // the first. Lockdown alone can still diagnose a disabled Developer Mode.
+    let fallback;
+    let (route, provider) = match s.ensure_tunnel().await {
+        Ok(tunnel) => (Ok(tunnel.connection.clone()), tunnel.lockdown.as_deref()),
+        Err(f) => match conn::route(&udid).await {
+            Ok(r) => {
+                fallback = r;
+                (Ok(fallback.connection.clone()), Some(fallback.provider.as_ref()))
+            }
+            Err(e) => (Err(format!("{}; lockdown diagnostics: {e:#}", f.message)), None),
+        },
+    };
+    // Only a UDID-verified RemotePairing session lacks a lockdown provider.
+    let remote = route.is_ok() && provider.is_none();
+    let paired = remote || match conn::mux_connect().await {
+        Ok(mut mux) => with_timeout(mux.get_pair_record(&udid)).await.is_some_and(|r| r.is_ok()),
         Err(_) => false,
     };
-    checks.push(if paired {
+    checks.push(if remote {
+        Check::new("pairing", true).detail("RemotePairing authenticated; USB pairing record not checked")
+    } else if paired {
         Check::new("pairing", true)
     } else {
         Check::new("pairing", true).status("fail").action(
@@ -386,36 +409,29 @@ pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
         )
     });
 
-    // 2. Reachable at all, and how.
-    let route = conn::route(&s.udid).await;
-    let connection = route.as_ref().ok().map(|r| r.connection.clone());
     checks.push(match &route {
-        Ok(r) => Check::new("connection", true).detail(r.connection.clone()),
+        Ok(_) if remote => Check::new("connection", true).detail("wifi (RemotePairing)"),
+        Ok(connection) => Check::new("connection", true).detail(connection.clone()),
         Err(e) => Check::new("connection", true)
             .status("fail")
-            .detail(format!("{e:#}"))
+            .detail(e.clone())
             .action(
                 "폰을 USB로 연결하거나 컴퓨터와 같은 LAN에 두고 화면을 켜 주세요. USB로 신뢰한 폰이 자동 검색되지 않으면 `iph --udid <UDID> connect --ip <폰 IP>`로 직접 주소를 등록할 수 있습니다.",
                 "Plug the phone in, or put it on the same LAN and wake its screen. If a USB-paired phone is not discovered, register its address with `iph --udid <UDID> connect --ip <phone IP>`.",
             ),
     });
 
-    // Inspect (and, with --fix-wifi, configure) the USB transport before
-    // developer services: a missing image must not prevent wireless setup.
-    let wifi = check_wifi(&s.udid, connection.as_deref(), args.fix_wifi).await;
-
-    // 3. Developer Mode. If it is off, make the switch appear in Settings.
-    let facts = match &route {
-        Ok(r) => Some(lockdown_facts(&*r.provider).await),
-        Err(_) => None,
+    let facts = match provider {
+        Some(provider) => Some(lockdown_facts(provider).await),
+        None => None,
     };
     let dev_mode = facts.as_ref().and_then(|f| f.developer_mode);
     checks.push(match dev_mode {
         Some(true) => Check::new("developer_mode", true),
         Some(false) => {
             let mut revealed = false;
-            if let Ok(r) = &route
-                && let Some(Ok(mut amfi)) = with_timeout(AmfiClient::connect(&*r.provider)).await {
+            if let Some(provider) = provider
+                && let Some(Ok(mut amfi)) = with_timeout(AmfiClient::connect(provider)).await {
                     revealed = with_timeout(amfi.reveal_developer_mode_option_in_ui())
                         .await
                         .is_some_and(|r| r.is_ok());
@@ -430,15 +446,36 @@ pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
             }
             c
         }
-        None if route.is_ok() => Check::new("developer_mode", true)
+        None if remote => Check::new("developer_mode", false)
+            .status("skipped")
+            .detail("RemotePairing has no lockdown provider; developer services checked separately"),
+        None if provider.is_some() => Check::new("developer_mode", true)
             .status("warn")
             .detail("could not ask the phone; judged by the services below"),
-        None => skip("developer_mode", true, "phone not reachable"),
+        None => Check::new("developer_mode", true).status("skipped").detail("phone not reachable"),
     });
+
+    Transport { connection: route.ok(), facts }
+}
+
+pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
+    let mut checks: Vec<Check> = Vec::new();
+    let skip = |name: &'static str, required: bool, why: &str| {
+        Check::new(name, required).status("skipped").detail(why.to_string())
+    };
+
+    let transport = transport_checks(s, &mut checks).await;
+    let services_allowed = transport.can_check_services();
+    let connection = transport.connection;
+    let locked = transport.facts.and_then(|f| f.locked);
+
+    // Inspect (and, with --fix-wifi, configure) the USB transport before
+    // developer services: a missing image must not prevent wireless setup.
+    let wifi = check_wifi(&s.udid, connection.as_deref(), args.fix_wifi).await;
 
     // 4. Developer disk image: its services must be on offer over the tunnel.
     let mut services_ok = false;
-    if route.is_ok() && dev_mode != Some(false) {
+    if services_allowed {
         let mut missing = missing_services(s).await;
         let mut mounted_from = None;
         let mut mount_note = None;
@@ -457,8 +494,8 @@ pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
                 Ok(source) => mounted_from = Some(source),
                 Err(e) => {
                     let mut note = format!("cryptex install failed: {e:#}");
-                    if let Ok(r) = &route {
-                        match tokio::time::timeout(Duration::from_secs(180), mount_ddi(&*r.provider)).await {
+                    if let Some(provider) = s.tunnel.as_ref().and_then(|t| t.lockdown.as_deref()) {
+                        match tokio::time::timeout(Duration::from_secs(180), mount_ddi(provider)).await {
                             Ok(Ok(())) => mounted_from = Some("Xcode".to_string()),
                             Ok(Err(e)) => note.push_str(&format!("; image mounter: {e:#}")),
                             Err(_) => note.push_str("; image mounter timed out"),
@@ -511,7 +548,7 @@ pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
         checks.push(skip(
             "developer_disk_image",
             true,
-            if route.is_ok() { "Developer Mode is off" } else { "phone not reachable" },
+            if connection.is_some() { "Developer Mode is off" } else { "phone not reachable" },
         ));
     }
 
@@ -523,7 +560,6 @@ pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
     // be a screen that cannot be read (2026-11-11: 25 minutes of "unlock the
     // phone" on an unlocked phone whose accessibility daemon answered only
     // with empty readings).
-    let locked = facts.as_ref().and_then(|f| f.locked);
     let mut front_ok = false;
     let mut tree_reported = false;
     if locked == Some(true) || services_ok {
@@ -646,26 +682,107 @@ pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
         );
     }
 
-    let ok = checks
-        .iter()
-        .all(|c| !c.required || c.status == "ok");
+    Ok(report(s, checks, connection))
+}
+
+fn report(s: &Session, checks: Vec<Check>, connection: Option<String>) -> crate::reply::Fields {
     let failing: Vec<Value> = checks
         .iter()
         .filter(|c| c.required && c.status != "ok")
         .map(|c| json!(c.check))
         .collect();
-    Ok(fields! {
-        "ready": ok,
+    fields! {
+        "ready": failing.is_empty(),
         "udid": s.udid.clone(),
         "connection": connection,
         "failing": failing,
         "checks": checks,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn doctor_reuses_remote_tunnel_and_requires_real_services_and_input() {
+        use crate::tcp::adapter::Adapter;
+        use idevice::rsd::{RsdHandshake, RsdService};
+
+        tokio::task::LocalSet::new().run_until(async {
+            let (transport, _peer) = tokio::io::duplex(4096);
+            let adapter = Adapter::new(
+                Box::new(transport),
+                "fd00::1".parse().unwrap(),
+                "fd00::2".parse().unwrap(),
+            ).to_async_handle();
+            let mut s = Session::new("TEST-PHONE".into(), crate::config::Config::default());
+            s.tunnel = Some(conn::Tunnel {
+                lockdown: None,
+                adapter,
+                rsd: RsdHandshake {
+                    services: Default::default(),
+                    properties: Default::default(),
+                    protocol_version: 1,
+                    uuid: "test".into(),
+                },
+                connection: "wifi".into(),
+                open_ms: 0,
+                heartbeat: None,
+            });
+
+            let mut checks = Vec::new();
+            let transport = transport_checks(&mut s, &mut checks).await;
+            assert!(transport.can_check_services());
+            assert_eq!(transport.connection.as_deref(), Some("wifi"));
+            assert_eq!(checks[0].status, "ok");
+            assert_eq!(checks[1].status, "ok");
+            assert!(checks[1].detail.as_deref().unwrap().contains("RemotePairing"));
+            assert_eq!((checks[2].check, checks[2].status, checks[2].required),
+                       ("developer_mode", "skipped", false));
+            assert_eq!(missing_services(&mut s).await.unwrap(), NEEDED_SERVICES);
+            for name in NEEDED_SERVICES {
+                s.tunnel.as_mut().unwrap().rsd.services.insert(name.to_string(), RsdService {
+                    entitlement: String::new(),
+                    port: 1234,
+                    uses_remote_xpc: true,
+                    features: None,
+                    service_version: None,
+                });
+            }
+            assert!(missing_services(&mut s).await.unwrap().is_empty());
+            assert_eq!(s.connects, 0, "doctor must not reopen the cached tunnel");
+            checks.push(Check::new("developer_disk_image", true));
+            let (front, ok) = front_checks(None, Some(Ok(true)), None);
+            assert!(ok);
+            checks.extend(front);
+            checks.push(Check::new("accessibility_tree", true));
+            checks.push(Check::new("touch_input", true));
+            let result = report(&s, checks.clone(), transport.connection.clone());
+            assert_eq!(result["ready"], true);
+            assert_eq!(result["failing"], json!([]));
+            let mut missing = checks.clone();
+            missing.iter_mut().find(|c| c.check == "developer_disk_image").unwrap().status = "fail";
+            let result = report(&s, missing, transport.connection.clone());
+            assert_eq!(result["ready"], false);
+            assert_eq!(result["failing"], json!(["developer_disk_image"]));
+            for status in ["fail", "skipped"] {
+                checks.last_mut().unwrap().status = status;
+                let result = report(&s, checks.clone(), transport.connection.clone());
+                assert_eq!(result["ready"], false);
+                assert_eq!(result["failing"], json!(["touch_input"]));
+            }
+        }).await;
+    }
+
+    #[test]
+    fn disabled_developer_mode_still_blocks_services_on_lockdown() {
+        let transport = Transport {
+            connection: Some("usb".into()),
+            facts: Some(LockdownFacts { developer_mode: Some(false), locked: None }),
+        };
+        assert!(!transport.can_check_services());
+    }
 
     fn wireless(values: [Option<bool>; 4]) -> wifi::Wireless {
         wifi::Wireless { values, ..Default::default() }
@@ -679,7 +796,7 @@ mod tests {
         assert!(c.user_action.is_none());
         let detail = c.detail.unwrap();
         assert!(detail.contains("no usbmuxd Network entry"));
-        assert!(detail.contains("direct IP route selected"));
+        assert!(detail.contains("independently of usbmuxd discovery"));
     }
 
     #[test]

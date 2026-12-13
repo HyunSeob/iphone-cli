@@ -444,7 +444,7 @@ const LOCKDOWN_GRACE: Duration = Duration::from_secs(4);
 /// Race verified RemotePairing against lockdown so a stale LAN address never
 /// delays a working VPN route for long. Only connection establishment is
 /// raced. Lockdown is preferred while it is still within `LOCKDOWN_GRACE`:
-/// it carries the heartbeat and is the route `doctor` and DDI use.
+/// it also provides lockdown for diagnostics and the legacy image mounter.
 pub async fn open_tunnel(udid: &str) -> Result<Tunnel> {
     let lockdown = Box::pin(async {
         with_discovery(udid, discovery::read().await, |mut route| async move {
