@@ -22,7 +22,7 @@ use crate::{
     },
     fields,
     i18n::t,
-    reply::Res,
+    reply::{Outcome, Res},
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -462,15 +462,16 @@ async fn transport_checks(s: &mut Session, checks: &mut Vec<Check>) -> Transport
 // Require a column spanning the drag and a separate detail pane across the center.
 fn sidebar_x(screen: &Screen) -> Option<f64> {
     let mid = screen.width / 2.0;
-    let rows = screen.elements.iter()
-        .filter(|e| e.on_screen && e.role == "button")
+    let visible = screen.elements.iter().filter(|e| e.on_screen && screen.in_front_app(e));
+    let rows = visible.clone()
+        .filter(|e| e.role == "button")
         .filter_map(|e| e.frame)
         .filter(|r| r.x >= 0.0 && r.x + r.w < mid && r.w > r.h);
     for row in rows.clone().filter(|r| r.y <= screen.height * 0.32) {
-        let mut aligned = rows.clone().filter(|r| r.x == row.x && r.w == row.w);
+        let mut aligned = rows.clone().filter(|r| r.x.round() == row.x.round() && r.w.round() == row.w.round());
         if aligned.clone().count() >= 3
             && aligned.any(|r| r.y + r.h >= screen.height * 0.68)
-            && screen.elements.iter().filter_map(|e| e.frame)
+            && visible.clone().filter_map(|e| e.frame)
                 .any(|r| r.x >= row.x + row.w && r.x <= mid && r.x + r.w > mid)
         {
             return Some(row.center().0);
@@ -487,12 +488,20 @@ async fn check_touch(
     loop {
         // At the end of a list only the opposite direction can move.
         let mut sidebar = None;
+        let mut failure = None;
+        let mut unread = false;
         for (there, back) in [("down", "up"), ("up", "down")] {
             match scroll(there, x).await {
                 Ok((true, _)) => {
-                    let _ = scroll(back, x).await;
+                    // If the first drag landed but could not be read, this
+                    // opposite drag may already have restored the list.
+                    if !unread {
+                        let _ = scroll(back, x).await;
+                    }
                     return if x.is_some() {
                         check.detail("the Settings sidebar moved after the center did not")
+                    } else if unread || failure.is_some() {
+                        check.detail("the second drag moved the screen after an inconclusive first attempt")
                     } else if there == "up" {
                         check.detail("the first drag did not move the screen; the second did")
                     } else {
@@ -504,16 +513,30 @@ async fn check_touch(
                         sidebar = sidebar_x(&screen);
                     }
                 }
-                Ok((false, None)) => return check.status("fail").detail("could not read the screen after the drag").action(
-                    "설정 화면이 보이는지 확인하고 다시 시도하세요.",
-                    "Make sure Settings is visible and try again.",
-                ),
+                Ok((false, None)) => unread = true,
                 Err(f) => {
-                    let mut failed = check.status("fail").detail(f.message);
-                    failed.user_action = f.hint;
-                    return failed;
+                    let mut failed = Check::new("touch_input", true).status("fail").detail(f.message).action(
+                        "기기 연결과 현재 설정 화면을 확인하세요.",
+                        "Check the device connection and the current Settings screen.",
+                    );
+                    if f.hint.is_some() {
+                        failed.user_action = f.hint;
+                    }
+                    if f.outcome != Outcome::NotSent {
+                        return failed;
+                    }
+                    failure = Some(failed);
                 }
             }
+        }
+        if let Some(failed) = failure {
+            return failed;
+        }
+        if unread {
+            return check.status("fail").detail("could not read the screen after the drag").action(
+                "설정 화면이 보이는지 확인하고 다시 시도하세요.",
+                "Make sure Settings is visible and try again.",
+            );
         }
         if sidebar.is_none() {
             break;
@@ -745,14 +768,14 @@ mod tests {
     // #17: iPad mini 6, 27.2.1, Display & Brightness. Only the sidebar scrolls.
     fn split_settings() -> Screen {
         let rows: Vec<_> = (0..12).map(|i| json!({
-            "id": i.to_string(), "role": "button",
+            "id": i.to_string(), "pid": 1, "role": "button",
             "frame": {"x": 16, "y": 283.5 + 49.5 * i as f64, "w": 264, "h": 49.5}
         })).collect();
         let mut screen: Screen = serde_json::from_value(json!({
             "width": 744, "height": 1133, "apps": [{"pid": 1}], "elements": rows
         })).unwrap();
         screen.elements.push(serde_json::from_value(json!({
-            "id": "detail", "role": "switch", "frame": {"x": 336, "y": 194.5, "w": 368, "h": 28}
+            "id": "detail", "pid": 1, "role": "switch", "frame": {"x": 336, "y": 194.5, "w": 368, "h": 28}
         })).unwrap());
         screen
     }
@@ -825,16 +848,80 @@ mod tests {
         assert!(check.detail.unwrap().contains("could not read"));
     }
 
+    #[test]
+    fn sidebar_tolerates_subpoint_variation_but_ignores_other_apps() {
+        let mut screen = split_settings();
+        for (i, row) in screen.elements.iter_mut().take(12).enumerate() {
+            row.frame.as_mut().unwrap().w += i as f64 / 30.0;
+        }
+        assert_eq!(sidebar_x(&screen), Some(148.0));
+        screen.elements.last_mut().unwrap().pid = 2;
+        assert_eq!(sidebar_x(&screen), None);
+    }
+
     #[tokio::test]
-    async fn touch_preserves_input_errors() {
-        let mut calls = 0;
-        let check = check_touch(async |_, _| {
-            calls += 1;
-            Err(crate::reply::Fail::unknown("input_failed", "HID failed"))
-        }).await;
-        assert_eq!(check.status, "fail");
-        assert_eq!(check.detail.as_deref(), Some("HID failed"));
-        assert_eq!(calls, 1);
+    async fn touch_retries_unsent_input_and_keeps_failure_guidance() {
+        for recovers in [false, true] {
+            let mut calls = Vec::new();
+            let check = check_touch(async |direction, x| {
+                assert_eq!(x, None);
+                calls.push(direction);
+                if recovers && calls.len() > 1 {
+                    return Ok((true, Some(split_settings())));
+                }
+                Err(crate::reply::Fail::not_sent("no_screen_size", "missing frame"))
+            }).await;
+            if recovers {
+                assert_eq!(check.status, "ok");
+                assert_eq!(calls, ["down", "up", "down"]);
+            } else {
+                assert_eq!(calls, ["down", "up"]);
+                assert_eq!(check.status, "fail");
+                assert_eq!(check.detail.as_deref(), Some("missing frame"));
+                assert!(check.user_action.is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn touch_sidebar_at_end_reverses_only_a_confirmed_move() {
+        for unread in [false, true] {
+            let mut sidebar = Vec::new();
+            let check = check_touch(async |direction, x| {
+                if x.is_some() {
+                    sidebar.push(direction);
+                    if unread && direction == "down" {
+                        return Ok((false, None));
+                    }
+                }
+                Ok((x.is_some() && direction == "up", Some(split_settings())))
+            }).await;
+            assert_eq!(check.status, "ok");
+            assert!(check.detail.unwrap().contains("sidebar"));
+            if unread {
+                assert_eq!(sidebar, ["down", "up"]);
+            } else {
+                assert_eq!(sidebar, ["down", "up", "down"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn touch_stops_on_unknown_input_in_either_pane() {
+        for target in [None, Some(148.0)] {
+            let mut calls = 0;
+            let check = check_touch(async |_, x| {
+                calls += 1;
+                if x != target {
+                    return Ok((false, Some(split_settings())));
+                }
+                Err(crate::reply::Fail::unknown("input_failed", "HID failed"))
+            }).await;
+            assert_eq!(check.status, "fail");
+            assert_eq!(check.detail.as_deref(), Some("HID failed"));
+            assert!(check.user_action.is_some());
+            assert_eq!(calls, if target.is_some() { 3 } else { 1 });
+        }
     }
 
     #[tokio::test]
