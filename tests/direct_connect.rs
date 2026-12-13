@@ -310,3 +310,30 @@ fn usb_stays_first_and_only_connection_setup_falls_back_to_cached_wifi() {
         "{requests:?}"
     );
 }
+
+#[test]
+fn doctor_rejects_a_cached_remote_address_without_authentication() {
+    let f = Fixture::new();
+    std::fs::write(f.cache().with_extension("remote"), "192.0.2.1").unwrap();
+    let (_, result) = f.run(&["--udid", "TEST-PHONE", "doctor", "--no-touch-test"]);
+    assert_eq!(result["ready"], false, "{result}");
+    assert!(result["connection"].is_null());
+    let checks = result["checks"].as_array().unwrap();
+    let connection = checks.iter().find(|c| c["check"] == "connection").unwrap();
+    assert_eq!(connection["status"], "fail");
+    let detail = connection["detail"].as_str().unwrap();
+    assert!(detail.contains("lockdown:") && detail.contains("no RemotePairing record"), "{detail}");
+    assert!(checks.iter().any(|c| c["check"] == "developer_disk_image" && c["status"] == "skipped"));
+}
+
+#[test]
+fn doctor_still_diagnoses_usb_when_the_tunnel_cannot_open() {
+    let f = Fixture::with_listing(listing("USB"));
+    let (_, result) = f.run(&["--udid", "TEST-PHONE", "doctor", "--no-touch-test"]);
+    assert_eq!(result["connection"], "usb", "{result}");
+    assert_eq!(result["ready"], false);
+    let checks = result["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["check"] == "pairing" && c["status"] == "fail"));
+    assert!(checks.iter().any(|c| c["check"] == "developer_mode" && c["status"] == "warn"));
+    assert!(checks.iter().any(|c| c["check"] == "developer_disk_image" && c["status"] == "fail"));
+}

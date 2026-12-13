@@ -78,4 +78,6 @@ Wi-Fi 전송·heartbeat·연결 후보 선택은 [연결 동작 원리](how-it-w
 
 `ok: true`는 점검 요청 자체가 끝났다는 뜻이므로 준비 여부는 `ready`로 확인합니다. `--no-touch-test`를 쓰면 필수 항목인 `touch_input`이 `skipped`가 되어 `ready: false`입니다.
 
+RemotePairing으로 연결되면 `connection`은 기존과 같이 `wifi`이고, 연결 검사 상세에 `RemotePairing`이 표시됩니다. `pairing`은 해당 기기와의 원격 인증 성공을 뜻합니다. 이 경로에서는 개발자 모드 설정을 직접 조회할 수 없어 `developer_mode`만 `required: false`, `skipped`로 표시합니다. 개발자 서비스, 화면 읽기, 터치 입력은 계속 필수로 검사합니다.
+
 알림 배너는 앱의 접근성 트리에 나오지 않아 탭을 가로챌 수 있습니다. 방해금지 모드가 필요하면 `iph dnd on`으로 켜고 작업 뒤 `iph dnd off`로 되돌립니다. [방해금지 모드 동작](how-it-works.md#7-방해금지-모드)을 참고하세요.
