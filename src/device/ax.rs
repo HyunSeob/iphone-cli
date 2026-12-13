@@ -73,7 +73,8 @@ pub struct AxState {
     pub full: Option<Arc<Dump>>,
     /// Dumps that arrived without any element (seen during animations).
     pub empty: u64,
-    empty_run: Option<(Instant, Instant)>,
+    /// Last empty arrival and time spent awaiting subsequent empty replies.
+    empty_run: Option<(Instant, Duration)>,
     pub closed: bool,
     /// Answers to `ask`, newest last, until the asker takes them.
     pub answers: std::collections::VecDeque<(Instant, Answer)>,
@@ -269,9 +270,12 @@ impl AxSub {
         (*answered == seq).then(|| (at.elapsed(), s.seq > seq))
     }
 
-    pub(crate) fn empty_span(&self) -> Duration {
+    pub(crate) fn empty_wait(&self) -> Duration {
         let s = self.state.lock().unwrap();
-        s.empty_run.map_or(Duration::ZERO, |(first, last)| last.saturating_duration_since(first))
+        if s.closed || s.answer_due {
+            return Duration::ZERO;
+        }
+        s.empty_run.map_or(Duration::ZERO, |(_, waited)| waited)
     }
 
     pub(crate) fn pending(&self) -> Option<Pending> {
@@ -468,9 +472,19 @@ fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
             return false;
         }
         let mut s = state.lock().unwrap();
-        if s.answer_due && s.asked_at.is_some_and(|at| arrived >= at + ANSWER_AT_LEAST) {
+        if s.answer_due
+            && let Some(asked) = s.asked_at
+            && arrived >= asked + ANSWER_AT_LEAST
+        {
             s.empty += 1;
-            s.empty_run.get_or_insert((arrived, arrived)).1 = arrived;
+            // Idle time between calls is not evidence of a stalled service.
+            let waited = match s.empty_run {
+                Some((last, total)) if asked.saturating_duration_since(last) < super::session::READ_TIMEOUT => {
+                    total.saturating_add(arrived.saturating_duration_since(asked.max(last)))
+                }
+                _ => Duration::ZERO,
+            };
+            s.empty_run = Some((arrived, waited));
             s.answer_due = false;
             return true;
         }
@@ -739,16 +753,80 @@ mod tests {
         assert_eq!(ax.request().unwrap(), at);
         assert!(accept(&ax.state, dump(DumpKind::Initial, true), ready));
         assert_eq!(ax.empty_count(), 1);
-        assert_eq!(ax.empty_span(), Duration::ZERO);
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
         ax.request().unwrap();
         let later = ready + Duration::from_secs(15);
         accept(&ax.state, dump(DumpKind::Initial, true), later);
-        assert_eq!(ax.empty_span(), Duration::from_secs(15));
+        assert_eq!(ax.empty_wait(), Duration::from_secs(15));
         accept(&ax.state, dump(DumpKind::Initial, false), later);
-        assert_eq!(ax.empty_span(), Duration::ZERO);
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
         assert!(ax.pending().is_none());
         ax.request().unwrap();
         assert!(ax.pending().is_some());
+    }
+
+    #[tokio::test]
+    async fn idle_gaps_cannot_authorize_a_service_restart() {
+        let (ax, _rx) = subscription();
+        let origin = Instant::now();
+        let empty = |start, end| {
+            ax.request().unwrap();
+            ax.state.lock().unwrap().asked_at = Some(origin + Duration::from_secs(start));
+            assert!(accept(&ax.state, dump(DumpKind::Initial, true), origin + Duration::from_secs(end)));
+        };
+        empty(0, 1);
+        empty(10, 11);
+        empty(20, 21);
+        assert_eq!(ax.empty_wait(), Duration::from_secs(2));
+        empty(100, 101);
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
+        empty(101, 108);
+        empty(108, 115);
+        assert_eq!(ax.empty_wait(), Duration::from_secs(14));
+        ax.invalidate_request();
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_empty_replies_without_lock_verification_leave_the_service_running() {
+        let (mut ax, mut rx) = subscription();
+        let (notify, changed) = watch::channel(0);
+        ax.changed = changed;
+        let state = ax.state.clone();
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let origin = Instant::now();
+        let phone = async {
+            for n in 0..3 {
+                assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+                let asked = origin + Duration::from_secs(n * 7);
+                state.lock().unwrap().asked_at = Some(asked);
+                assert!(accept(&state, dump(DumpKind::Initial, true), asked + Duration::from_secs(7)));
+                notify.send(n + 1).unwrap();
+            }
+        };
+        let (_, result) = tokio::join!(phone, session.standalone_read(Default::default()));
+        let failure = result.unwrap_err();
+        assert_eq!(failure.extra["ax_restart_skipped"], "lock state unknown");
+        assert!(failure.extra["phone_locked"].is_null());
+        assert_eq!(session.ax.as_ref().unwrap().empty_wait(), Duration::from_secs(14));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn undecodable_payload_offers_replacement_without_reissuing() {
+        let (ax, mut rx) = subscription();
+        ax.request().unwrap();
+        let id = ax.pending().unwrap().id;
+        ax.state.lock().unwrap().unparsed += 1;
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let out = session.standalone_read(Default::default()).await.unwrap();
+        assert_eq!(out["request_id"], id.to_string());
+        assert_eq!(out["ax_state"], "unparsed");
+        assert!(out["suggested_actions"].as_array().unwrap().contains(&serde_json::json!("reask")));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

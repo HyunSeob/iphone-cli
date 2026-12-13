@@ -606,7 +606,7 @@ impl Session {
                 out.insert("outcome".into(), json!(crate::reply::Outcome::Pending));
                 out.insert("hint".into(), json!(f.hint));
                 let mut actions = vec!["check_request", "screenshot"];
-                if out.get("ax_state").and_then(Value::as_str) == Some("additional_only") {
+                if matches!(out.get("ax_state").and_then(Value::as_str), Some("additional_only" | "unparsed")) {
                     actions.push("reask");
                 }
                 out.insert("suggested_actions".into(), json!(actions));

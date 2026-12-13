@@ -342,11 +342,16 @@ fn read_hint(result: &mut Value) {
     }
     let Some(id) = result["request_id"].as_str() else { return };
     let next = json!({"request_id": id});
-    let context = if result["ax_state"] == "additional_only" {
-        "Only supplementary data arrived. "
+    let context = match result["ax_state"].as_str() {
+        Some("additional_only") => "Only supplementary data arrived. ",
+        Some("unparsed") => "An AX payload could not be decoded. ",
+        _ => "",
+    };
+    let lock_hint = if result.get("phone_locked").is_some_and(Value::is_null) {
+        "The phone's lock state is unverified. "
     } else { "" };
     let hint = json!(format!(
-        "{context}Call iph_read with {next} to keep waiting. Tap/find share this request. Check the result before retrying input. If loss is suspected, iph_read with {{\"reask\":true}} replaces the request and can interrupt a slow tree."
+        "{context}{lock_hint}Call iph_read with {next} to keep waiting. Tap/find share this request. Check the result before retrying input. If loss is suspected, iph_read with {{\"reask\":true}} replaces the request and can interrupt a slow tree."
     ));
     if pending {
         result["hint"] = hint;
@@ -441,9 +446,11 @@ mod tests {
         let hint = result["error"]["hint"].as_str().unwrap();
         assert!(hint.contains("supplementary") && hint.contains("abc") && hint.contains("reask"));
         assert_eq!(result["ok"], false);
-        let mut result = json!({"ok":true, "state":"pending", "request_id":"abc"});
+        let mut result = json!({"ok":true, "state":"pending", "request_id":"abc",
+            "ax_state":"unparsed", "phone_locked":null});
         read_hint(&mut result);
-        assert!(result["hint"].as_str().unwrap().contains("iph_read"));
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("iph_read") && hint.contains("decoded") && hint.contains("unverified"));
         assert_eq!(result["ok"], true);
     }
 

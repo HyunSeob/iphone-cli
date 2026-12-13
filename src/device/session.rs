@@ -68,7 +68,7 @@ pub fn reuse() -> Duration {
         .unwrap_or(REUSE)
 }
 /// A slice of daemon time. Only the waiter expires, never a live request.
-const READ_TIMEOUT: Duration = Duration::from_secs(14);
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(14);
 /// The phone's accessibility daemon is not ended more often than this.
 const AX_RESTART_GAP: Duration = Duration::from_secs(120);
 /// Shortest time between the end of one input session and the start of the
@@ -645,8 +645,13 @@ impl Session {
                     && locked != Some(true)
                 {
                     let id = observation.id;
-                    let context = if observation.state == "additional_only" {
-                        t("보충 데이터만 도착했습니다. ", "Only supplementary data arrived. ")
+                    let context = match observation.state {
+                        "additional_only" => t("보충 데이터만 도착했습니다. ", "Only supplementary data arrived. "),
+                        "unparsed" => t("AX 응답을 해석하지 못했습니다. ", "An AX payload could not be decoded. "),
+                        _ => "",
+                    };
+                    let lock_hint = if locked.is_none() {
+                        t("잠금 해제 여부는 확인되지 않았습니다. ", "The phone's lock state is unverified. ")
                     } else { "" };
                     let hint = t(
                         "`iph read --request-id <id>`로 같은 요청을 이어서 기다리세요. tap/find도 이 요청을 기다리므로 입력을 다시 시도하기 전에 결과를 확인하세요. 유실이 의심될 때만 `iph read --reask`를 쓰세요. 진행 중인 읽기가 끊길 수 있습니다.",
@@ -665,7 +670,7 @@ impl Session {
                         .with("phone_locked", serde_json::json!(locked))
                         .with("empty_dumps", empty)
                         .with("unparsed_dumps", observation.unparsed)
-                        .hint(format!("{context}{hint}").replace("<id>", &id.to_string())));
+                        .hint(format!("{context}{lock_hint}{hint}").replace("<id>", &id.to_string())));
                 }
                 let lately = self.ax_restarted_at.is_some_and(|at| at.elapsed() < AX_RESTART_GAP);
                 let mut why_not = "";
@@ -674,10 +679,12 @@ impl Session {
                     // answer either.
                     self.ax_restart_unhelpful = true;
                 }
-                let span = self.ax.as_ref().map_or(Duration::ZERO, AxSub::empty_span);
+                let span = self.ax.as_ref().map_or(Duration::ZERO, AxSub::empty_wait);
                 if stall && locked != Some(true) {
-                    if !restart_eligible(locked, span) {
-                        why_not = "lock state unknown or empty replies may be transient";
+                    if locked.is_none() {
+                        why_not = "lock state unknown";
+                    } else if !restart_eligible(locked, span) {
+                        why_not = "empty replies may be transient";
                     } else if restarted {
                         why_not = "it was already ended once during this reading";
                     } else if self.system_in_front {
@@ -727,6 +734,11 @@ impl Session {
                 .with("phone_locked", locked.map(serde_json::Value::Bool).unwrap_or(serde_json::Value::Null));
                 return Err(if locked == Some(true) {
                     fail.hint(t("폰이 잠겨 있습니다. 잠금을 풀어 주세요.", "The phone is locked. Unlock it."))
+                } else if stall && locked.is_none() {
+                    fail.with("ax_restart_skipped", why_not).hint(t(
+                        "빈 응답만 받았고 잠금 상태를 확인할 수 없어 서비스를 재시작하지 않았습니다. 폰이 잠금 해제되어 있는지 확인한 뒤 다시 읽으세요.",
+                        "Only empty replies arrived. Lock state is unknown, so the service was left running. Check that the phone is unlocked and read again.",
+                    ))
                 } else if stall && self.system_in_front {
                     fail.with("ax_restart_skipped", why_not).hint(t(
                         "폰의 화면 읽기 서비스가 응답하지 않습니다. 홈 화면이나 제어 센터 같은 시스템 화면이 앞에 있습니다. 화면 기록 중에는 제어 센터가 읽히지 않습니다. `iph button home`으로 닫거나 `iph launch`로 앱을 띄운 뒤 다시 읽으세요. 이 두 명령은 화면을 못 읽어도 나갑니다.",
