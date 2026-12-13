@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 pub enum Outcome {
     /// The command ran to the end.
     Done,
+    /// A standalone read is still waiting for its first pass.
+    Pending,
     /// Nothing reached the phone. Safe to try again.
     NotSent,
     /// Input may have reached the phone. Look at the screen; do not resend.
@@ -22,6 +24,7 @@ impl Outcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Outcome::Done => "done",
+            Outcome::Pending => "pending",
             Outcome::NotSent => "not_sent",
             Outcome::Unknown => "unknown",
         }

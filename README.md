@@ -13,7 +13,7 @@
 
 - **Direct Apple developer services** — connects over USB or Wi-Fi to the same accessibility and HID services Xcode uses, with no signing or test runner
 - **Accessibility tree, not screenshots** — reads structured UI elements cleanly, and runs multi-step flows in one call with a built-in QuickJS engine (`iph script`)
-- **Agent-ready** — CLI + MCP server (`iph mcp`) + safety-first outcomes (`done` / `not_sent` / `unknown`)
+- **Agent-ready** — CLI + MCP server (`iph mcp`) + safety-first outcomes (`done` / `pending` / `not_sent` / `unknown`)
 - **Single native binary (macOS & Windows)** — no Python, Node.js, or Appium runtime; install one binary and target a real iPhone on **iOS 27+**
 
 [Website](https://hyunseob.github.io/iphone-cli/) · [llms.txt](https://hyunseob.github.io/iphone-cli/llms.txt) · [crates.io](https://crates.io/crates/iphone-cli) · [한국어](README.ko.md)
@@ -56,7 +56,7 @@ $ iph tap "General"
 | Works in the EU | **Yes** (no Mirroring needed) | No (Mirroring unavailable) | Yes | Yes |
 | Unicode / clipboard text input | **Yes (paste + restore)** | Simulated keystrokes | Yes | Varies |
 | Built-in multi-step scripting | **Yes (embedded QuickJS)** | External / per-turn calls | External SDK | Per-turn MCP calls |
-| Safety outcome contract | **`done` / `not_sent` / `unknown`** | Varies | Standard exceptions | Standard tool errors |
+| Safety outcome contract | **`done` / `pending` / `not_sent` / `unknown`** | Varies | Standard exceptions | Standard tool errors |
 | Target scope | Real iPhone, **iOS 27+** | Real iPhone, iOS 18+ (macOS 15+) | Real iOS & Simulators | Simulators, Android, WDA iOS |
 
 - **Choose `iphone-cli` (`iph`)** when you want Claude Code, Codex, or another AI agent to operate a **real iPhone (iOS 27+)** via the **accessibility tree** without Xcode or WebDriverAgent — including on **Windows** or in the **EU**.
@@ -147,7 +147,7 @@ Every command prints JSON; add `--human` for people. The device is chosen by `--
 | `iph connect --ip <IP>` | Verify and save the selected paired phone's IP |
 | `iph devices` | Connected phones, iOS version, connection, readiness |
 | `iph setup` / `iph doctor` | Preparation and checks |
-| `iph read [--app] [--all] [--full] [--raw] [--max-age ms]` | Elements on screen. `--all` includes off-screen ones, `--full` adds identifiers (about 0.5 s more), `--raw` attaches every numbered attribute, `--app` keeps the app in front and what hangs under it, web view content from its web process included. When the app in front shows nothing but itself, it reads again for up to 3 s, then adds a `no_elements` warning |
+| `iph read [--app] [--all] [--full] [--raw] [--max-age ms] [--request-id ID] [--reask]` | Elements on screen. `--all` includes off-screen ones, `--full` adds identifiers (about 0.5 s more), `--raw` attaches every numbered attribute, `--app` keeps the app in front and what hangs under it, web view content from its web process included. When the app in front shows nothing but itself, it reads again for up to 3 s, then adds a `no_elements` warning |
 | `iph find <selector>` | Elements matching a selector |
 | `iph tap <selector \| x,y> [--long ms] [--double]` | Tap the middle of an element, or a point |
 | `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | Swipe. `--drag` slows to a stop before lifting, so nothing coasts |
@@ -166,6 +166,15 @@ Every command prints JSON; add `--human` for people. The device is chosen by `--
 | `iph dnd <on\|off\|status>` | Turn Do Not Disturb on, put the earlier Focus back, or show the current state |
 | `iph syslog <start\|read\|stop\|status> [--app app] [--process name] [--pid N] [--level L] [--after SEQ] [--grep RE] [--max N] [-o file]` | Capture the phone's log in memory while other commands run; `read` returns what is new without stopping it, `stop` can return the latest matching entries. See [Phone log](#phone-log) |
 | `iph stop` | Stop the resident process for this phone |
+
+### Slow screen readings
+
+Standalone `iph read` and MCP `iph_read` return the screen as usual. After about 14 seconds waiting for the first tree, a slow read returns `state: "pending"` and a `request_id` while the request stays active. Setup, lock checks and postprocessing can add time. Reads inside scripts and batches still require a screen or fail.
+
+- A pending result has no elements. Use `iph read --request-id <ID>` or call `iph_read` with `{"request_id":"<ID>"}`. Each lookup waits up to 14 seconds for the same first pass and returns as soon as it arrives. If still pending, you get the same ID. No separate sleep is needed. You can inspect the screen between calls with `iph screenshot -o screen.png`.
+- `ax_pending_ms` measures request age. `additional_only` means supplementary data arrived without a usable first pass. This does not prove loss. `tap` and `find` share the outstanding request. Check the read before repeating any input.
+- Results retrieved by ID include `age_ms` since first-pass arrival. If `superseded: true`, a newer screen arrived. Read again before acting. Start a new read after an empty response (`ax_empty`).
+- Input, a newer request or disconnection can expire the ID. After an external screen change or a suspected lost reply, `iph read --reask` (MCP `{"reask":true}`) replaces the request. This can interrupt ongoing work.
 
 ### Selectors
 
@@ -190,11 +199,12 @@ Scripts, MCP and batch also take an object: `{label, label_contains, label_regex
 
 | `outcome` | Meaning | Exit code |
 |---|---|---|
+| `pending` | Standalone read still waiting. Check with the same `request_id` | 3 |
 | `done` | Ran to the end. With `ok: false`: everything was done, but what was looked for is not there (below) | 0, 1 with `ok: false` |
 | `not_sent` | Nothing reached the phone. Safe to try again | 1 |
 | `unknown` | Input may have reached the phone. **Do not resend**; read the screen | 2 |
 
-The exit code is 0 only with `ok: true`. `batch`, `script` and `run` follow the same table (1 when nothing went out). The one `ok: false` with `outcome: "done"` is `scroll --until` that did not find its target: the scrolls did go out, so it is not `not_sent`; the result has `error.code: "not_found"`, `found: false`, exit code 1. Trying again is safe, but the screen has moved by those scrolls.
+A pending read returns `ok: true` and CLI exit code 3 so that shell chains stop before using a missing screen. `batch`, `script` and `run` follow the same table (1 when nothing went out). The one `ok: false` with `outcome: "done"` is `scroll --until` that did not find its target: the scrolls did go out, so it is not `not_sent`; the result has `error.code: "not_found"`, `found: false`, exit code 1. Trying again is safe, but the screen has moved by those scrolls.
 
 The phone does not acknowledge touch reports. So results separate `sent` from `verified` (the screen was read again afterwards), and taps, typing and scrolls report `screen_changed`. When another app came to the front, `app_changed: true` is added.
 
@@ -226,7 +236,7 @@ udid = "00008130-…"
 input_idle_secs = 120    # close the input session after this long unused; 0 closes it after every command
 idle_exit_secs = 1800    # the resident process exits after this long without requests
 screen_video = false     # also take the screen video while sending input. Touches do not need it, and over Wi-Fi it clogs the tunnel
-restart_accessibility = true  # when the phone's accessibility daemon stops answering or answers only with empty readings, end it so the phone starts a new one (takes about 20 s)
+restart_accessibility = true  # allow restarting the phone's accessibility daemon after repeated empty replies
 record_max_secs = 1800   # `iph record` ends a recording after this long (up to 1.4 GB at the phone's 6 Mbit/s)
 
 [script]
@@ -269,7 +279,7 @@ iph syslog stop                               # or: stop --grep "general" --max 
 - **The file (optional):** `-o <file>` also writes every kept entry to a JSON Lines file with its whole message, readable by you only: a `{"event": "start", …}` line, one line per entry (`seq`, `time` (UTC), `pid`, `process`, `sender`, `level`, `subsystem`, `category`, `message`) and a final `{"event": "end", "reason": …}` line. A file without an `end` line was cut off by a killed resident process. At `--max-mb` MiB (1 to 4096, 64 by default; it needs `-o`) the file moves to `<file>.1`, replacing the previous one (the `start` line goes with it). Starting again empties the file once the phone has started sending; a `start` that fails leaves it as it was.
 - **Filters:** `--app` keeps the entries of an app, named by bundle id or display name the way `iph launch` takes it (repeatable). iph looks up where the app is installed and keeps an entry when its executable lies in that bundle, so the app's extensions count too and the filter keeps matching across restarts of the app. An app that is not installed (or a name that fits two) fails before anything starts. `--process` keeps entries by executable name, exactly (repeatable); Settings is `Preferences`. With both, an entry is kept if it is from any listed app or any listed process. `--level` drops anything below debug, info, notice, error or fault, whichever of those selected it. `--pid` makes the phone send only that process's entries, so it narrows what `--app` and `--process` can match.
 - **Volume:** unfiltered over Wi-Fi it is a lot. In one 60 s idle run the phone sent about 4,800 entries/s, 1.4 MB/s. At that rate the default buffer holds about 20 s (100,000 entries), so read often or filter with `--process` for anything longer. An entry of about 290 B as JSON weighs about 430 B in memory, so a full default buffer takes about 41 MiB; the 64 MiB limit applies when messages run long.
-- **Cost to other commands:** in one run over Wi-Fi (an iPhone 16 Pro, the first tap after starting iph: 6 taps without a capture, 4 with an unfiltered capture receiving 2,900 to 9,900 entries/s, 3 with `--pid`), the capture did not slow taps: the medians were 10.0, 10.1 and 9.7 s. Every tap over 6 s, with a capture or without, waited for one screen reading the phone did not answer, which iph asks again after 6.5 s. The resident process used at most 12% of one core. The volume itself costs reads: with the phone locked, a `read` took 2.3 s at 9,000 unfiltered entries/s against 1.0 s without a capture, so over Wi-Fi use `--pid` when reads must stay quick (`--app` and `--process` filter on the computer, after the entries have crossed the network).
+- **Cost to other commands:** in one run over Wi-Fi (an iPhone 16 Pro, the first tap after starting iph: 6 taps without a capture, 4 with an unfiltered capture receiving 2,900 to 9,900 entries/s, 3 with `--pid`), the capture did not slow taps: the medians were 10.0, 10.1 and 9.7 s. Every tap over 6 s, with a capture or without, waited for one screen reading the phone did not answer, which the version tested asked again after 6.5 s. The resident process used at most 12% of one core. The volume itself costs reads: with the phone locked, a `read` took 2.3 s at 9,000 unfiltered entries/s against 1.0 s without a capture, so over Wi-Fi use `--pid` when reads must stay quick (`--app` and `--process` filter on the computer, after the entries have crossed the network).
 - **`stop`:** returns `seen` (entries the phone sent), `kept` (put in the buffer), `buffer` and why it ended, and with `-o` also `rotations` and `path`. With `--grep` or `--max` it also returns `matched`, the number of entries in the buffer that matched, and `entries`, the latest `--max` of them, oldest first (50 by default, at most 1000, cut like `read`'s). The buffer is gone after `stop`, so read what you need first.
 - **What ends a capture:** `stop`, a dropped connection, iph rebuilding its connections (after a command times out or the phone stops answering), `iph stop`, a newer build of iph replacing the resident process, or the resident process exiting after its idle time (a capture does not keep it alive). The `end` line (with `-o`) and `status` say which. A capture is not restarted by itself, so a gap in the log is never hidden. One capture runs at a time: a second `start` fails with `capture_running`, or with `capture_ended` while an ended capture waits to be read; `stop` it first.
 - **After a dropped connection** the phone sends nothing to the next capture for about 20 to 30 s. `status` and `read` say so in a `hint` while nothing has arrived.

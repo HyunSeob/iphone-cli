@@ -67,12 +67,7 @@ pub fn reuse() -> Duration {
         .map(Duration::from_millis)
         .unwrap_or(REUSE)
 }
-/// How long to wait for one dump before asking again. Dumps requested during
-/// an animation sometimes never come.
-/// How long to wait for the answer to a request before asking again. Every
-/// request restarts the phone's wait, so this must be generous: answers took
-/// up to 5.8 s while a list was still settling.
-const ASK_AGAIN: Duration = Duration::from_millis(6500);
+/// A slice of daemon time. Only the waiter expires, never a live request.
 const READ_TIMEOUT: Duration = Duration::from_secs(14);
 /// The phone's accessibility daemon is not ended more often than this.
 const AX_RESTART_GAP: Duration = Duration::from_secs(120);
@@ -89,27 +84,16 @@ const REAP_WITHIN: Duration = REAP_CONNECT.saturating_add(media::STOP_WITHIN);
 const SHUTDOWN_REAP_WITHIN: Duration = Duration::from_secs(20);
 const SECOND_PASS_WAIT: Duration = Duration::from_millis(2500);
 
-/// How the phone's accessibility daemon failed a reading, when that calls
-/// for ending it so the phone starts a new one.
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub(crate) enum AxStall {
-    /// Not a word on a connection that is up.
-    Silent,
-    /// Only answers that carry nothing (no application, no element). That is
-    /// how it stayed for 25 minutes on 2026-11-11 (every reading
-    /// `ax_timeout`, three empty answers each) while the phone was unlocked
-    /// and showing Settings; a new daemon answered at once.
-    EmptyOnly,
+// Three completed empty first passes were observed repeatedly on a
+// stuck, unlocked phone. Silence alone is also normal during a long read.
+const EMPTY_LIMIT: u64 = 3;
+
+fn ax_stall(empty: u64, unparsed: u64) -> bool {
+    empty >= EMPTY_LIMIT && unparsed == 0
 }
 
-/// `empty` and `unparsed`: answers of each kind during the failed reading.
-/// Answers that were not understood point at the parser, not the daemon.
-pub(crate) fn ax_stall(empty: u64, unparsed: u64) -> Option<AxStall> {
-    match (empty, unparsed) {
-        (0, 0) => Some(AxStall::Silent),
-        (_, 0) => Some(AxStall::EmptyOnly),
-        _ => None,
-    }
+fn restart_eligible(locked: Option<bool>, elapsed: Duration) -> bool {
+    locked == Some(false) && elapsed >= READ_TIMEOUT
 }
 
 pub struct Session {
@@ -117,6 +101,7 @@ pub struct Session {
     pub config: Config,
     pub tunnel: Option<Tunnel>,
     pub ax: Option<AxSub>,
+    pub(crate) pending_read: Option<(String, crate::actions::ReadArgs)>,
     pub input: Option<InputSession>,
     pub(crate) input_used: Instant,
     /// When the last input session ended, to keep the next one apart from it.
@@ -254,6 +239,7 @@ impl Session {
             config,
             tunnel: None,
             ax: None,
+            pending_read: None,
             input: None,
             recorder: crate::record::Recorder::Idle,
             reap_after: None,
@@ -340,7 +326,16 @@ impl Session {
         Some(arrived.elapsed())
     }
 
+    /// A pending tree may describe the screen before input. Retire its
+    /// channel so a late push cannot be accepted as a post-input answer.
+    pub(crate) fn retire_pending_ax(&mut self) {
+        if self.ax.as_ref().is_some_and(AxSub::invalidate_request) {
+            self.ax = None;
+        }
+    }
+
     pub fn invalidate_readings(&mut self) {
+        self.retire_pending_ax();
         self.stale_before = Some(Instant::now());
     }
 
@@ -529,9 +524,19 @@ impl Session {
     /// One reading of the screen as the raw dump plus its sequence number.
     /// `full` waits for the second pass (identifiers).
     pub async fn dump(&mut self, fresh: Fresh, full: bool) -> Res<(u64, Arc<Dump>)> {
+        self.dump_for(fresh, full, None).await
+    }
+
+    async fn dump_for(
+        &mut self,
+        fresh: Fresh,
+        full: bool,
+        mut resume: Option<uuid::Uuid>,
+    ) -> Res<(u64, Arc<Dump>)> {
         let mut started = Instant::now();
         let mut restarted = false;
         let mut reconnects = 0;
+        let retrieving = resume.is_some();
         let mut second_pass_retries = 0;
         let mut fresh = fresh;
         // The connection's counts of empty and not understood answers when
@@ -539,11 +544,21 @@ impl Session {
         // how the phone is answering now.
         let mut base: Option<(Instant, u64, u64)> = None;
         loop {
-            self.ensure_ax().await?;
-            let ax = self.ax.as_mut().unwrap();
-            if base.is_none_or(|(opened, _, _)| opened != ax.opened) {
-                base = Some((ax.opened, ax.empty_count(), ax.unparsed_count()));
+            if let Some(id) = resume {
+                self.refresh_connection();
+                if !self.ax.as_ref().is_some_and(|a| a.matches_request(id)) {
+                    return Err(Fail::not_sent("ax_request_expired", "the screen request is no longer current")
+                        .hint(t("새 화면을 `iph read`로 읽어 주세요.", "Use `iph read` for a new reading.")));
+                }
+            } else {
+                self.ensure_ax().await?;
             }
+            let ax = self.ax.as_mut().unwrap();
+            if base.is_some_and(|(opened, _, _)| opened != ax.opened) {
+                base = None;
+            }
+            let (_, empty_start, unparsed_start) =
+                *base.get_or_insert_with(|| (ax.opened, ax.empty_count(), ax.unparsed_count()));
             let usable = match (self.stale_before, ax.latest_arrival()) {
                 (Some(limit), Some(arrived)) => arrived >= limit,
                 _ => true,
@@ -555,25 +570,17 @@ impl Session {
                     .map(|(seq, dump, _)| (seq, dump)),
                 _ => None,
             };
+            let mut pending = None;
             let got = match cached {
                 Some(c) => Some(c),
                 None => {
-                    // A connection that has not delivered yet already has its
-                    // answer on the way; asking again would only delay it.
-                    let mut asked_at = if ax.latest().is_none() && ax.opened.elapsed() < ASK_AGAIN {
-                        Some(ax.opened)
-                    } else {
-                        ax.request().ok()
-                    };
+                    let waiting = Instant::now();
                     let mut got = None;
-                    while let Some(at) = asked_at {
-                        // Anything that arrives sooner than an answer can
-                        // belongs to an earlier request and may predate what
-                        // the caller wants to see.
-                        if let Some(x) = ax.wait_arrived(at + ANSWER_AT_LEAST, ASK_AGAIN).await {
+                    while let Ok(at) = ax.request_or_join(resume.take()) {
+                        let left = READ_TIMEOUT.saturating_sub(waiting.elapsed());
+                        if let Some(x) = ax.wait_arrived(at + ANSWER_AT_LEAST, left).await {
                             crate::device::ax::trace(|| {
-                                let ms = ax
-                                    .latest_arrival()
+                                let ms = ax.latest_arrival()
                                     .map(|t| t.saturating_duration_since(at).as_millis())
                                     .unwrap_or(0);
                                 format!("answer accepted {ms} ms after the request")
@@ -581,37 +588,85 @@ impl Session {
                             got = Some(x);
                             break;
                         }
-                        if ax.is_closed() || started.elapsed() >= READ_TIMEOUT {
+                        // Snapshot pending before lock diagnostics. If a reply
+                        // raced the timer, take it before considering a retry.
+                        pending = ax.pending();
+                        if pending.is_some() || ax.is_closed() {
                             break;
                         }
-                        asked_at = ax.request().ok();
+                        got = ax.wait_arrived(at + ANSWER_AT_LEAST, Duration::ZERO).await;
+                        // A ticket identifies exactly one request, even if it
+                        // completed empty with time left in this wait.
+                        if retrieving || got.is_some() || waiting.elapsed() >= READ_TIMEOUT
+                            || ax.empty_count() - empty_start >= EMPTY_LIMIT
+                        {
+                            break;
+                        }
+                        // A completed empty first pass allows a fresh ask.
                     }
                     got
                 }
             };
             let Some((seq, dump)) = got else {
-                if self.ax.as_ref().is_some_and(|a| a.is_closed()) && reconnects < 2 {
+                if !retrieving && ax.is_closed() && reconnects < 2 {
                     reconnects += 1;
                     self.ax_closed();
                     continue;
                 }
-                let (empty, unparsed) = match (self.ax.as_ref(), base) {
-                    (Some(a), Some((_, e0, u0))) => {
-                        (a.empty_count().saturating_sub(e0), a.unparsed_count().saturating_sub(u0))
+                let empty = ax.empty_count() - empty_start;
+                let unparsed = ax.unparsed_count() - unparsed_start;
+                let up = !ax.is_closed();
+                if retrieving && pending.is_none() {
+                    if !up {
+                        return Err(Fail::not_sent("ax_request_expired", "the accessibility connection closed")
+                            .hint(t("새 화면을 `iph read`로 읽어 주세요.", "Use `iph read` for a new reading.")));
                     }
-                    _ => (0, 0),
-                };
-                let up = self.ax.as_ref().is_some_and(|a| !a.is_closed());
-                let stall = if up { ax_stall(empty, unparsed) } else { None };
+                    return Err(Fail::not_sent("ax_empty", "the request completed with an empty accessibility tree")
+                        .hint(t("새 화면을 `iph read`로 읽어 주세요.", "Use `iph read` for a new reading.")));
+                }
+                let stall = up && ax_stall(empty, unparsed);
                 // Empty answers are also what a locked phone might send; a
                 // daemon that is fine is not ended for that.
-                let locked = match stall {
-                    Some(AxStall::EmptyOnly) => match conn::route(&self.udid).await {
-                        Ok(r) => conn::passcode_locked(&*r.provider).await,
-                        Err(_) => None,
-                    },
-                    _ => None,
+                let check_lock = !retrieving && (empty > 0 || pending.is_some());
+                let locked = if up && check_lock
+                    && let Some(provider) = self.tunnel.as_ref().and_then(|t| t.lockdown.as_deref())
+                {
+                    tokio::time::timeout(Duration::from_secs(2), conn::passcode_locked(provider))
+                        .await.ok().flatten()
+                } else {
+                    None
                 };
+                if locked == Some(true) {
+                    self.retire_pending_ax();
+                }
+                // A quiet open channel cannot tell a lost request from a
+                // slow tree. Do not kill axauditd or repeat the subscription.
+                if let Some(observation) = pending
+                    && locked != Some(true)
+                {
+                    let id = observation.id;
+                    let context = if observation.state == "additional_only" {
+                        t("보충 데이터만 도착했습니다. ", "Only supplementary data arrived. ")
+                    } else { "" };
+                    let hint = t(
+                        "`iph read --request-id <id>`로 같은 요청을 이어서 기다리세요. tap/find도 이 요청을 기다리므로 입력을 다시 시도하기 전에 결과를 확인하세요. 유실이 의심될 때만 `iph read --reask`를 쓰세요. 진행 중인 읽기가 끊길 수 있습니다.",
+                        "Use `iph read --request-id <id>` to keep waiting. Tap/find share this request. Check the result before retrying input. Only if loss is suspected, `iph read --reask` replaces the request and can interrupt a slow tree.",
+                    );
+                    let message = if observation.unparsed > 0 {
+                        "an AX payload could not be decoded while waiting for the accessibility tree"
+                    } else {
+                        "still waiting for the accessibility tree"
+                    };
+                    return Err(Fail::not_sent("ax_timeout", message)
+                        .with("ax_pending", true)
+                        .with("request_id", id.to_string())
+                        .with("ax_pending_ms", observation.at.elapsed().as_millis() as u64)
+                        .with("ax_state", observation.state)
+                        .with("phone_locked", serde_json::json!(locked))
+                        .with("empty_dumps", empty)
+                        .with("unparsed_dumps", observation.unparsed)
+                        .hint(format!("{context}{hint}").replace("<id>", &id.to_string())));
+                }
                 let lately = self.ax_restarted_at.is_some_and(|at| at.elapsed() < AX_RESTART_GAP);
                 let mut why_not = "";
                 if restarted {
@@ -619,8 +674,11 @@ impl Session {
                     // answer either.
                     self.ax_restart_unhelpful = true;
                 }
-                if stall.is_some() && locked != Some(true) {
-                    if restarted {
+                let span = self.ax.as_ref().map_or(Duration::ZERO, AxSub::empty_span);
+                if stall && locked != Some(true) {
+                    if !restart_eligible(locked, span) {
+                        why_not = "lock state unknown or empty replies may be transient";
+                    } else if restarted {
                         why_not = "it was already ended once during this reading";
                     } else if self.system_in_front {
                         why_not = "the home screen or a system panel was in front";
@@ -632,13 +690,10 @@ impl Session {
                         why_not = "[daemon] restart_accessibility = false";
                     }
                 }
-                if stall.is_some() && locked != Some(true) && why_not.is_empty() {
+                if stall && locked == Some(false) && why_not.is_empty() {
                     restarted = true;
-                    let waited = started.elapsed().as_secs();
-                    let how = match stall {
-                        Some(AxStall::EmptyOnly) => format!("sent only empty answers ({empty})"),
-                        _ => "gave no answer".to_string(),
-                    };
+                    let waited = span.as_secs();
+                    let how = format!("sent only empty answers ({empty})");
                     match self.restart_ax_daemon().await {
                         Ok(pid) => {
                             eprintln!(
@@ -672,21 +727,23 @@ impl Session {
                 .with("phone_locked", locked.map(serde_json::Value::Bool).unwrap_or(serde_json::Value::Null));
                 return Err(if locked == Some(true) {
                     fail.hint(t("폰이 잠겨 있습니다. 잠금을 풀어 주세요.", "The phone is locked. Unlock it."))
-                } else if stall.is_some() && self.system_in_front {
+                } else if stall && self.system_in_front {
                     fail.with("ax_restart_skipped", why_not).hint(t(
                         "폰의 화면 읽기 서비스가 응답하지 않습니다. 홈 화면이나 제어 센터 같은 시스템 화면이 앞에 있습니다. 화면 기록 중에는 제어 센터가 읽히지 않습니다. `iph button home`으로 닫거나 `iph launch`로 앱을 띄운 뒤 다시 읽으세요. 이 두 명령은 화면을 못 읽어도 나갑니다.",
                         "The phone's screen-reading service is not answering, and the home screen or a system panel such as Control Center is in front. Control Center cannot be read while the screen is being recorded. Close it with `iph button home` or bring an app up with `iph launch`, then read again; both go out without a reading.",
                     ))
-                } else if stall.is_some() && self.ax_restart_unhelpful {
+                } else if stall && self.ax_restart_unhelpful {
                     fail.with("ax_restart_skipped", why_not).hint(t(
                         "폰의 화면 읽기 서비스를 다시 띄워도 응답이 없습니다. 폰을 잠갔다가 다시 풀어 주세요.",
                         "The phone's screen-reading service did not answer after a restart either. Lock the phone and unlock it again.",
                     ))
-                } else if stall.is_some() {
+                } else if stall {
                     fail.with("ax_restart_skipped", why_not).hint(t(
-                        "폰의 화면 읽기 서비스(axauditd)가 응답하지 않습니다. 폰이 잠긴 것은 아닙니다. 잠시 뒤 다시 시도하세요. iph가 2분에 한 번까지 그 서비스를 다시 띄웁니다.",
-                        "The phone's screen-reading service (axauditd) is not answering. The phone is not locked. Try again shortly; iph restarts that service at most every 2 minutes.",
+                        "폰의 화면 읽기 서비스(axauditd)가 빈 응답만 보냈습니다. 잠시 뒤 다시 시도하세요.",
+                        "The phone's screen-reading service (axauditd) returned only empty answers. Try again shortly.",
                     ))
+                } else if unparsed == 0 {
+                    fail.hint(t("화면을 다시 읽어 주세요.", "Try reading the screen again."))
                 } else {
                     fail.hint(t(
                         "화면 읽기 응답을 이해하지 못했습니다. `iph read --raw`로 확인하세요.",
@@ -703,6 +760,7 @@ impl Session {
             }
             match ax.wait_full(seq, SECOND_PASS_WAIT).await {
                 Some(merged) => return Ok((seq, merged)),
+                None if retrieving => return Ok((seq, dump)),
                 None => {
                     // A newer reading replaced this one: take that instead.
                     if ax.seq() > seq && started.elapsed() < READ_TIMEOUT {
@@ -724,13 +782,24 @@ impl Session {
     }
 
     pub async fn screen(&mut self, fresh: Fresh, full: bool, opts: BuildOptions) -> Res<(u64, Screen)> {
+        self.screen_for(fresh, full, opts, None).await
+    }
+
+    pub(crate) async fn screen_for(
+        &mut self,
+        fresh: Fresh,
+        full: bool,
+        opts: BuildOptions,
+        mut resume: Option<uuid::Uuid>,
+    ) -> Res<(u64, Screen)> {
         let mut fresh = fresh;
         let mut last = None;
         // A reading taken while an app is coming to the front can lack the
         // application's frame; look again rather than hand out a screen
         // without a size.
-        for _ in 0..3 {
-            let (seq, dump) = Box::pin(self.dump(fresh, full)).await?;
+        let attempts = if resume.is_some() { 1 } else { 3 };
+        for _ in 0..attempts {
+            let (seq, dump) = Box::pin(self.dump_for(fresh, full, resume.take())).await?;
             // A reading goes on without the display when the phone does not
             // say which is in use (it may be folding): it carries the reason,
             // and no gesture is sent on it.
@@ -840,6 +909,7 @@ impl Session {
     /// opened and the gesture is sent once more. A gesture that failed
     /// halfway is never repeated.
     pub async fn send_gesture(&mut self, gesture: Gesture) -> Res<()> {
+        self.retire_pending_ax();
         for attempt in 0..2 {
             let input = self.ensure_input().await?;
             let before = input.reports_sent();
@@ -1027,7 +1097,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{AxStall, Session, Unaimed, ax_stall, plain_path, unaimed};
+    use super::{Session, Unaimed, ax_stall, plain_path, unaimed};
 
     #[tokio::test]
     async fn a_reading_on_a_phone_not_known_to_have_two_displays_asks_for_no_display() {
@@ -1062,13 +1132,15 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_that_sends_only_empty_answers_is_restarted_too() {
-        // Before: only a silent daemon was ended (`empty == 0 && unparsed == 0`),
-        // and one that sent three empty answers a reading stayed stuck.
-        assert_eq!(ax_stall(0, 0), Some(AxStall::Silent));
-        assert_eq!(ax_stall(3, 0), Some(AxStall::EmptyOnly));
-        // Answers the parser could not read are not the daemon's fault.
-        assert_eq!(ax_stall(0, 1), None);
-        assert_eq!(ax_stall(2, 1), None);
+    fn only_repeated_empty_answers_justify_restart() {
+        use super::{READ_TIMEOUT, restart_eligible};
+        assert!(!restart_eligible(None, READ_TIMEOUT));
+        assert!(!restart_eligible(Some(true), READ_TIMEOUT));
+        assert!(!restart_eligible(Some(false), std::time::Duration::from_secs(4)));
+        assert!(restart_eligible(Some(false), READ_TIMEOUT));
+        assert!(!ax_stall(0, 0));
+        assert!(!ax_stall(2, 0));
+        assert!(ax_stall(3, 0));
+        assert!(!ax_stall(3, 1));
     }
 }

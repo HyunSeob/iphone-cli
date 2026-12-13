@@ -191,8 +191,15 @@ pub fn render(cmd: &str, v: &Value) -> String {
             out.push(format!("✓ {}  wifi  {}  UDID verified, address saved", s(&v["udid"]), s(&v["ip"])));
             out.push(s(&v["hint"]));
         }
+        "read" if v["state"] == "pending" => {
+            out.push(format!("pending  {}  {} ms", s(&v["ax_state"]), s(&v["ax_pending_ms"])));
+            out.push(s(&v["hint"]));
+        }
         "read" | "find" => {
             if cmd == "read" {
+                if v["superseded"] == true {
+                    out.push(s(&v["hint"]));
+                }
                 let apps: Vec<String> = v["apps"]
                     .as_array()
                     .map(|a| a.iter().map(|x| s(&x["name"])).collect())

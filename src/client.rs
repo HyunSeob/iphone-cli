@@ -230,7 +230,7 @@ pub async fn request(udid: &str, cmd: &str, args: Value) -> Value {
             stop(udid).await;
             continue;
         }
-        events::record("request", if value["ok"] == true { "ok" } else { "error" }, started.elapsed().as_millis(),
+        events::record("request", if value["state"] == "pending" { "pending" } else if value["ok"] == true { "ok" } else { "error" }, started.elapsed().as_millis(),
             json!({ "udid": udid, "command": cmd, "outcome": value["outcome"], "error": value["error"] }));
         return value;
     }
