@@ -658,6 +658,7 @@ impl Session {
         if args.app {
             screen.retain_front_app();
         }
+        Box::pin(self.fill_bundle_ids(&mut screen.apps)).await;
         let has_ids = screen.elements.iter().any(|e| e.identifier.is_some());
         let mut out = fields! {
             "screen": {"width": screen.width, "height": screen.height},
