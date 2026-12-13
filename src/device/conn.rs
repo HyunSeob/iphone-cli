@@ -390,6 +390,9 @@ pub(crate) async fn direct_provider(udid: &str, address: WifiAddress) -> Result<
 }
 
 pub struct Tunnel {
+    /// Reuse this route for read-only diagnostics. Discovering another
+    /// Wi-Fi route starts a second heartbeat and closes the first.
+    pub(crate) lockdown: Option<Box<dyn IdeviceProvider>>,
     pub adapter: AdapterHandle,
     pub rsd: RsdHandshake,
     pub connection: String,
@@ -447,6 +450,7 @@ pub async fn open_tunnel(udid: &str) -> Result<Tunnel> {
         with_discovery(udid, discovery::read().await, |mut route| async move {
             let mut tunnel = open_tunnel_with_provider(&*route.provider, &route.connection).await?;
             tunnel.heartbeat = route.heartbeat.take();
+            tunnel.lockdown = Some(route.provider);
             Ok(tunnel)
         })
         .await
@@ -531,6 +535,7 @@ pub(crate) async fn finish_tunnel(
     let stream = step("RSD connect", adapter.connect(rsd_port)).await?;
     let rsd = step("RSD handshake", RsdHandshake::new(stream)).await?;
     Ok(Tunnel {
+        lockdown: None,
         adapter,
         rsd,
         connection: connection.into(),
@@ -791,6 +796,7 @@ mod tests {
                         crate::config::Config::default(),
                     );
                     session.tunnel = Some(Tunnel {
+                        lockdown: None,
                         adapter,
                         rsd,
                         connection: "wifi".into(),

@@ -123,10 +123,15 @@ Every command outputs JSON by default; pass `--human` for human-readable output.
 
 ---
 
+## Pending screen reads
+
+If `iph read` returns `state: "pending"` (CLI exit 3, `ok: true`), continue with `iph read --request-id <ID>` (MCP `iph_read` with `{"request_id":"<ID>"}`). Each lookup waits up to 14 seconds for the same first pass and returns when ready. Read again before acting if `superseded: true`. Tap and find share the same pending request. Only if loss is suspected, replace the read with `iph read --reask` (MCP `{"reask":true}`). This may interrupt a slow tree. Never replay input to recover a read.
+
 ## Safety Outcome Contract
 
 | `outcome` | Meaning | Exit Code |
 |---|---|---|
+| `pending` | Standalone read still waiting, no elements yet | `3` |
 | `done` | Completed (`ok: false` only when `scroll --until` finishes without finding target) | `0` (`1` if `ok: false`) |
 | `not_sent` | Nothing reached the phone; safe to retry | `1` |
 | `unknown` | Input may have reached the phone; **do not resend**, read the screen first | `2` |

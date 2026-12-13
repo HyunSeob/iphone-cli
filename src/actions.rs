@@ -58,7 +58,7 @@ const UNASKED_MEMORY: Duration = Duration::from_secs(5);
 const UNREAD_NOTE: &str =
     "the screen could not be read; sent on the last known screen size, not verified";
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReadArgs {
     /// Only the foreground application's elements.
@@ -71,6 +71,8 @@ pub struct ReadArgs {
     pub raw: bool,
     /// Accept a cached reading up to this old instead of asking the phone.
     pub max_age_ms: Option<u64>,
+    pub request_id: Option<String>,
+    pub reask: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,10 +412,11 @@ fn front_app_empty(screen: &Screen) -> bool {
 fn empty_app_warning(waited: Duration) -> Value {
     json!({
         "code": "no_elements",
-        "message": format!(
-            "the app in front showed no elements besides itself, also after {:.1} s of reading again",
-            waited.as_secs_f64()
-        ),
+        "message": if waited.is_zero() {
+            "the requested first pass showed only the application element".to_owned()
+        } else {
+            format!("the app in front showed no elements besides itself, also after {:.1} s of reading again", waited.as_secs_f64())
+        },
         "hint": t(
             "웹뷰가 아직 내용을 채우는 중이거나, 화면이 그림·canvas라 접근성 정보가 없을 수 있습니다. 잠시 뒤 `iph read`로 다시 읽고, 그래도 비면 `iph screenshot`으로 보고 좌표로 누르세요.",
             "A web view may still be filling in its content, or the screen is a picture or canvas without accessibility information. Read again with `iph read` in a moment; if it stays empty, look with `iph screenshot` and tap by point.",
@@ -581,20 +584,61 @@ impl Session {
         BuildOptions { include_offscreen: all, raw }
     }
 
+    // A top-level read can return a ticket. Each call waits for the same
+    // first pass until it arrives or this caller's waiting period ends.
+    pub(crate) async fn standalone_read(&mut self, mut args: ReadArgs) -> Res {
+        if let Some(key) = &args.request_id
+            && let Some((id, original)) = &self.pending_read
+            && key == id
+        {
+            args.app |= original.app;
+            args.all |= original.all;
+            args.full |= original.full;
+            args.raw |= original.raw;
+        }
+        match self.cmd_read(args.clone()).await {
+            Err(f) if f.code == "ax_timeout" && f.extra.get("ax_pending") == Some(&Value::Bool(true)) => {
+                let Some(id) = f.extra.get("request_id").and_then(Value::as_str) else { return Err(f) };
+                self.pending_read = Some((id.to_owned(), args));
+                let mut out = f.extra;
+                out.remove("ax_pending");
+                out.insert("state".into(), json!("pending"));
+                out.insert("outcome".into(), json!(crate::reply::Outcome::Pending));
+                out.insert("hint".into(), json!(f.hint));
+                let mut actions = vec!["check_request", "screenshot"];
+                if matches!(out.get("ax_state").and_then(Value::as_str), Some("additional_only" | "unparsed")) {
+                    actions.push("reask");
+                }
+                out.insert("suggested_actions".into(), json!(actions));
+                Ok(out)
+            }
+            result => result,
+        }
+    }
+
     pub async fn cmd_read(&mut self, args: ReadArgs) -> Res {
+        if args.request_id.is_some() && (args.reask || args.max_age_ms.is_some())
+            || args.reask && args.max_age_ms.is_some()
+        {
+            return Err(Fail::invalid("request_id, reask and max_age_ms are mutually exclusive"));
+        }
+        let resume = args.request_id.as_deref().map(uuid::Uuid::parse_str).transpose()
+            .map_err(|_| Fail::invalid("request_id must be a UUID"))?;
+        if args.reask {
+            self.retire_pending_ax();
+        }
         let fresh = match args.max_age_ms {
             Some(ms) => Fresh::MaxAge(Duration::from_millis(ms)),
             None => Fresh::Force,
         };
         let full = args.full || args.raw;
         let opts = Self::build_opts(args.all, args.raw);
-        let (mut seq, mut screen) = self.screen(fresh, full, opts).await?;
+        let (mut seq, mut screen) = self.screen_for(fresh, full, opts, resume).await?;
         let started = Instant::now();
-        while front_app_empty(&screen) {
+        while resume.is_none() && front_app_empty(&screen) {
             // A reading that does not come back within the time left, or
-            // fails, leaves the one in hand as the answer. (Giving up on the
-            // wait is safe: the phone's accessibility daemon is only ended
-            // after a reading has gone unanswered far longer than this.)
+            // fails, leaves the one in hand as the answer. Cancelling the
+            // waiter leaves an outstanding request available to later reads.
             let left = EMPTY_APP_WAIT.saturating_sub(started.elapsed() + EMPTY_APP_PAUSE);
             if left.is_zero() {
                 break;
@@ -610,7 +654,7 @@ impl Session {
                 Err(_) => break,
             }
         }
-        let still_empty = front_app_empty(&screen).then(|| started.elapsed());
+        let still_empty = front_app_empty(&screen).then(|| if resume.is_some() { Duration::ZERO } else { started.elapsed() });
         if args.app {
             screen.retain_front_app();
         }
@@ -623,6 +667,15 @@ impl Session {
             "seq": seq,
             "elements": screen.elements,
         };
+        if resume.is_some()
+            && let Some((age, newer)) = self.ax.as_ref().and_then(|ax| ax.reply_freshness(seq))
+        {
+            out.insert("age_ms".into(), json!(age.as_millis() as u64));
+            out.insert("superseded".into(), json!(newer));
+            if newer {
+                out.insert("hint".into(), json!(t("더 최근 화면이 도착했습니다. 입력 전에 다시 읽으세요.", "A newer screen arrived. Read again before acting.")));
+            }
+        }
         if let Some(why) = &screen.display_unknown {
             out.insert("warning".into(), display_warning(why));
         } else if let Some(waited) = still_empty {
@@ -1265,6 +1318,7 @@ impl Session {
             .await?;
         let before = Some(screen.signature());
         let input_began = Instant::now();
+        self.retire_pending_ax();
         let input = self.ensure_input().await?;
         if let Err(e) = input.key(usage, &modifiers).await {
             self.drop_input();
@@ -1338,6 +1392,7 @@ impl Session {
         let bundle = self.resolve_bundle(&args.app).await?;
         let mut svc = self.app_service().await?;
         let arguments: Vec<&str> = args.arguments.iter().map(String::as_str).collect();
+        self.retire_pending_ax();
         let launch_began = Instant::now();
         // From here the launch request may have reached the phone.
         let launched = tokio::time::timeout(

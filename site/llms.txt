@@ -2,6 +2,10 @@
 
 > Single-binary Rust CLI and MCP server by HyunSeob that lets AI agents (Claude Code, Codex, etc.) read and operate any app on a real physical iPhone (iOS 27+) via the native accessibility tree — without Xcode, XCUITest, WebDriverAgent, code signing, or an app installed on the phone. Works on macOS and Windows over USB or Wi-Fi.
 
+## Pending screen reads
+
+If `iph read` returns `state: "pending"` (CLI exit 3, `ok: true`), continue with `iph read --request-id <ID>` (MCP `iph_read` with `{"request_id":"<ID>"}`). Each lookup waits up to 14 seconds for the same first pass and returns when ready. Read again before acting if `superseded: true`. Tap and find share the same pending request. Only if loss is suspected, replace the read with `iph read --reask` (MCP `{"reask":true}`). This may interrupt a slow tree. Never replay input to recover a read.
+
 ## Key Facts
 
 - Repository: https://github.com/HyunSeob/iphone-cli
@@ -15,7 +19,7 @@
   - Sends touch/keyboard input directly via iOS 27 CoreDevice services (`displayservice` + `universalhid`) with no Xcode or WebDriverAgent
   - Embedded QuickJS runtime (`iph script`, `iph run`) for multi-step loops, conditionals, and list extraction (`readList`) in a single agent call
   - Built-in stdio MCP server (`iph mcp`, 21 `iph_*` tools) + Claude Code / Codex Agent Skill (`skills/iph/SKILL.md`)
-  - Safety-first outcome contract (`done`, `not_sent`, `unknown`) to prevent accidental double taps or duplicate submissions
+  - Safety-first outcome contract (`done`, `pending`, `not_sent`, `unknown`) to prevent accidental double taps or duplicate submissions
 
 ## Quick Install & Agent Setup
 

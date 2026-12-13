@@ -53,6 +53,16 @@ pub struct AxState {
     /// When the last request went out, and whether its answer is still due.
     pub asked_at: Option<Instant>,
     pub answer_due: bool,
+    /// Local continuation key, never sent to the device. DTX pushes do not
+    /// identify the subscribe call that prompted them.
+    request_id: uuid::Uuid,
+    /// Keep the accepted first pass separate from unsolicited updates to
+    /// the live cache. Two pushes can land before a waiter runs again.
+    reply: Option<(Instant, u64, Arc<Dump>)>,
+    unparsed_at_request: u64,
+    // An additional pass can appear without a usable initial pass.
+    // It may also belong to a previous request, so never treat it as ready.
+    saw_additional: bool,
     /// When the phone last sent a first-pass dump nobody asked for.
     pub unasked_at: Option<Instant>,
     /// Payloads the parser gave up on.
@@ -63,6 +73,8 @@ pub struct AxState {
     pub full: Option<Arc<Dump>>,
     /// Dumps that arrived without any element (seen during animations).
     pub empty: u64,
+    /// Last empty arrival and time spent awaiting subsequent empty replies.
+    empty_run: Option<(Instant, Duration)>,
     pub closed: bool,
     /// Answers to `ask`, newest last, until the asker takes them.
     pub answers: std::collections::VecDeque<(Instant, Answer)>,
@@ -83,6 +95,13 @@ pub fn trace(msg: impl FnOnce() -> String) {
         let t = START.get_or_init(Instant::now).elapsed().as_millis();
         eprintln!("[trace {t:>8}] {}", msg());
     }
+}
+
+pub(crate) struct Pending {
+    pub id: uuid::Uuid,
+    pub at: Instant,
+    pub state: &'static str,
+    pub unparsed: u64,
 }
 
 pub struct AxSub {
@@ -109,12 +128,14 @@ impl AxSub {
             .port;
         let stream = adapter.connect(port).await?;
         let mut dtx = RemoteServerClient::new(stream);
+        trace(|| "ax subscribe (open)".into());
         subscribe(&mut dtx).await?;
         let opened = Instant::now();
 
         let state = Arc::new(Mutex::new(AxState {
             asked_at: Some(opened),
             answer_due: true,
+            request_id: uuid::Uuid::new_v4(),
             ..Default::default()
         }));
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
@@ -184,12 +205,19 @@ impl AxSub {
                             Ok((Err(e), bytes)) => {
                                 debug_keep(&bytes, true);
                                 eprintln!("[{}] accessibility payload of {size} bytes not understood: {e:#}", crate::clock::now_utc());
-                                task_state.lock().unwrap().unparsed += 1;
+                                let mut s = task_state.lock().unwrap();
+                                s.empty_run = None;
+                                s.unparsed += 1;
                                 ticks += 1;
                                 let _ = changed_tx.send(ticks);
                                 continue;
                             }
-                            Err(_) => continue,
+                            Err(_) => {
+                                let mut s = task_state.lock().unwrap();
+                                s.empty_run = None;
+                                s.unparsed += 1;
+                                continue;
+                            }
                         };
                         trace(|| format!("ax dump {:?} elements={} bytes={size}", dump.kind, dump.elements.len()));
                         if accept(&task_state, dump, arrived) {
@@ -217,18 +245,74 @@ impl AxSub {
         self.state.lock().unwrap().closed
     }
 
-    /// Ask the phone for a new dump. Returns when the request was made.
-    ///
-    /// The phone answers a request about 1.1 s after the *last* one it got:
-    /// every new request restarts that wait, so asking again while an answer
-    /// is on its way only delays it.
     pub fn request(&self) -> Result<Instant> {
-        self.cmd
-            .send(Cmd::Subscribe)
-            .map_err(|_| anyhow!("accessibility connection closed"))?;
-        let now = Instant::now();
+        self.request_or_join(None)
+    }
+
+    pub(crate) fn matches_request(&self, id: uuid::Uuid) -> bool {
+        let s = self.state.lock().unwrap();
+        !s.closed && !id.is_nil() && s.request_id == id
+    }
+
+    /// Invalidate late replies before input. An outstanding request also
+    /// needs a new channel, since its pushes carry no correlation ID.
+    pub(crate) fn invalidate_request(&self) -> bool {
         let mut s = self.state.lock().unwrap();
+        s.request_id = uuid::Uuid::nil();
+        s.reply = None;
+        s.empty_run = None;
+        s.answer_due
+    }
+
+    pub(crate) fn reply_freshness(&self, seq: u64) -> Option<(Duration, bool)> {
+        let s = self.state.lock().unwrap();
+        let (at, answered, _) = s.reply.as_ref()?;
+        (*answered == seq).then(|| (at.elapsed(), s.seq > seq))
+    }
+
+    pub(crate) fn empty_wait(&self) -> Duration {
+        let s = self.state.lock().unwrap();
+        if s.closed || s.answer_due {
+            return Duration::ZERO;
+        }
+        s.empty_run.map_or(Duration::ZERO, |(_, waited)| waited)
+    }
+
+    pub(crate) fn pending(&self) -> Option<Pending> {
+        let s = self.state.lock().unwrap();
+        let at = s.asked_at.filter(|_| s.answer_due && !s.closed)?;
+        let unparsed = s.unparsed - s.unparsed_at_request;
+        let state = if unparsed > 0 {
+            "unparsed"
+        } else if s.saw_additional {
+            "additional_only"
+        } else {
+            "waiting"
+        };
+        Some(Pending { id: s.request_id, at, state, unparsed })
+    }
+
+    /// A waiter timing out does not cancel the phone's work. Check and
+    /// enqueue under the same lock as accept(), including the race where
+    /// the dump landed between two IPC calls from the same reader.
+    pub(crate) fn request_or_join(&self, resume: Option<uuid::Uuid>) -> Result<Instant> {
+        let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return Err(anyhow!("accessibility connection closed"));
+        }
+        if let Some(at) = s.asked_at
+            && (s.answer_due || resume == Some(s.request_id))
+        {
+            trace(|| format!("ax join {} ms after request", at.elapsed().as_millis()));
+            return Ok(at);
+        }
+        let now = Instant::now();
+        s.saw_additional = false;
+        s.unparsed_at_request = s.unparsed;
+        self.cmd.send(Cmd::Subscribe).map_err(|_| anyhow!("accessibility connection closed"))?;
+        s.reply = None;
         s.asked_at = Some(now);
+        s.request_id = uuid::Uuid::new_v4();
         s.answer_due = true;
         Ok(now)
     }
@@ -244,15 +328,16 @@ impl AxSub {
 
     /// Wait for a first-pass dump that arrived at or after `earliest`.
     pub async fn wait_arrived(&mut self, earliest: Instant, timeout: Duration) -> Option<(u64, Arc<Dump>)> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout)?;
         loop {
             {
                 let s = self.state.lock().unwrap();
-                if s.initial_at.is_some_and(|at| at >= earliest)
-                    && let Some(d) = s.initial.clone() {
-                        return Some((s.seq, d));
-                    }
-                if s.closed {
+                if let Some((at, seq, dump)) = &s.reply
+                    && *at >= earliest
+                {
+                    return Some((*seq, dump.clone()));
+                }
+                if s.closed || !s.answer_due {
                     return None;
                 }
             }
@@ -378,15 +463,37 @@ async fn subscribe(dtx: &mut RemoteServerClient<Box<dyn idevice::ReadWrite>>) ->
     .map_err(|e| anyhow!("{SUBSCRIBE} failed: {e:?}"))
 }
 
-/// Store a dump. Returns false for dumps that carry nothing.
+/// Store a dump and report whether a waiter should wake up.
 fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
     if dump.elements.is_empty() || dump.applications.is_empty() {
-        state.lock().unwrap().empty += 1;
+        // Empty additional data and notifications can arrive while an
+        // unrelated initial tree is still being built.
+        if !matches!(dump.kind, DumpKind::Initial) {
+            return false;
+        }
+        let mut s = state.lock().unwrap();
+        if s.answer_due
+            && let Some(asked) = s.asked_at
+            && arrived >= asked + ANSWER_AT_LEAST
+        {
+            s.empty += 1;
+            // Idle time between calls is not evidence of a stalled service.
+            let waited = match s.empty_run {
+                Some((last, total)) if asked.saturating_duration_since(last) < super::session::READ_TIMEOUT => {
+                    total.saturating_add(arrived.saturating_duration_since(asked.max(last)))
+                }
+                _ => Duration::ZERO,
+            };
+            s.empty_run = Some((arrived, waited));
+            s.answer_due = false;
+            return true;
+        }
         return false;
     }
     match dump.kind {
         DumpKind::Initial => {
             let mut s = state.lock().unwrap();
+            s.empty_run = None;
             s.seq += 1;
             s.initial = Some(Arc::new(dump));
             s.initial_at = Some(arrived);
@@ -396,6 +503,7 @@ fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
             let answers = s.answer_due
                 && s.asked_at.is_some_and(|at| arrived >= at + ANSWER_AT_LEAST);
             if answers {
+                s.reply = Some((arrived, s.seq, s.initial.as_ref().unwrap().clone()));
                 s.answer_due = false;
             } else {
                 s.unasked_at = Some(arrived);
@@ -408,7 +516,10 @@ fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
         }
         DumpKind::Additional => {
             let (seq, initial) = {
-                let s = state.lock().unwrap();
+                let mut s = state.lock().unwrap();
+                if s.answer_due && s.asked_at.is_some_and(|at| arrived >= at) {
+                    s.saw_additional = true;
+                }
                 match s.initial.clone() {
                     Some(i) => (s.seq, i),
                     None => return false,
@@ -431,5 +542,356 @@ fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
             true
         }
         DumpKind::Other(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::ReadArgs;
+    use crate::device::session::Session;
+
+    fn subscription() -> (AxSub, mpsc::UnboundedReceiver<Cmd>) {
+        let (cmd, rx) = mpsc::unbounded_channel();
+        let (tx, changed) = watch::channel(0);
+        let task = tokio::spawn(async move { tx.closed().await });
+        let ax = AxSub {
+            cmd,
+            state: Arc::new(Mutex::new(AxState::default())),
+            changed,
+            task,
+            opened: Instant::now(),
+        };
+        (ax, rx)
+    }
+
+    fn dump(kind: DumpKind, empty: bool) -> Dump {
+        let key = ObjKey { pid: 1, object_id: 1 };
+        let keys: Vec<_> = (!empty).then_some(key).into_iter().collect();
+        Dump {
+            kind,
+            applications: keys.clone(),
+            elements: keys.iter().map(|k| (*k, Default::default())).collect(),
+            order: keys,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_poll_wakes_on_arrival_and_preserves_one_subscription_across_calls() {
+        for (seconds, calls) in [(3, 1), (9, 1), (24, 2), (31, 3), (120, 9)] {
+            let (mut ax, mut rx) = subscription();
+            let (notify, changed) = watch::channel(0);
+            ax.changed = changed;
+            let state = ax.state.clone();
+            let mut session = Session::new("test".into(), Default::default());
+            session.ax = Some(ax);
+            let start = tokio::time::Instant::now();
+            let delay = Duration::from_secs(seconds);
+            let phone = async {
+                tokio::time::sleep(delay).await;
+                let mut tree = dump(DumpKind::Initial, false);
+                let app = tree.elements.get_mut(&tree.applications[0]).unwrap();
+                app.attrs.insert(crate::ax::attrs::FRAME, Ka::Obj {
+                    class: "NSValue".into(),
+                    fields: vec![("NS.rectval".into(), Ka::Str("{{0, 0}, {430, 932}}".into()))],
+                });
+                // AX timestamps use std::time, independent of the paused Tokio clock.
+                let at = state.lock().unwrap().asked_at.unwrap();
+                assert!(accept(&state, tree, at + delay));
+                notify.send(1).unwrap();
+            };
+            let client = async {
+                let mut id = None;
+                for call in 1..=calls {
+                    let args = ReadArgs { request_id: id.clone(), ..Default::default() };
+                    let out = session.standalone_read(args).await.unwrap();
+                    if call == calls {
+                        assert!(out.contains_key("elements"), "response at {seconds}s");
+                        assert!(start.elapsed().abs_diff(delay) < Duration::from_millis(50));
+                    } else {
+                        assert_eq!(out["state"], "pending");
+                        let current = out["request_id"].as_str().unwrap();
+                        let original = id.get_or_insert_with(|| current.to_owned());
+                        assert_eq!(current, original.as_str());
+                        assert!(start.elapsed().abs_diff(Duration::from_secs(call * 14)) < Duration::from_millis(50));
+                    }
+                }
+            };
+            tokio::join!(phone, client);
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_long_poll_keeps_the_ticket_and_disconnect_wakes_the_next_waiter() {
+        let (mut ax, mut rx) = subscription();
+        let (notify, changed) = watch::channel(0);
+        ax.changed = changed;
+        let state = ax.state.clone();
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let first = session.standalone_read(ReadArgs::default()).await.unwrap();
+        let id = first["request_id"].as_str().unwrap();
+        let poll = || ReadArgs { request_id: Some(id.into()), ..Default::default() };
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), session.standalone_read(poll())).await;
+        assert!(cancelled.is_err());
+        assert_eq!(session.ax.as_ref().unwrap().pending().unwrap().id.to_string(), id);
+        let disconnect = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            state.lock().unwrap().closed = true;
+            notify.send(1).unwrap();
+        };
+        let start = tokio::time::Instant::now();
+        let (_, result) = tokio::join!(disconnect, session.standalone_read(poll()));
+        assert_eq!(result.unwrap_err().code, "ax_request_expired");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_read_yields_then_poll_returns_the_tree_without_subscribing_again() {
+        let (ax, mut rx) = subscription();
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let first = session.standalone_read(ReadArgs { all: true, ..Default::default() }).await.unwrap();
+        let id = first["request_id"].as_str().unwrap();
+        let poll = || ReadArgs { request_id: Some(id.into()), ..Default::default() };
+        assert_eq!(first["state"], "pending");
+        assert_eq!(first["outcome"], "pending");
+        assert!(!first.contains_key("elements"));
+        assert!(first["hint"].as_str().unwrap().contains(&format!("iph read --request-id {id}")));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+
+        let at = Instant::now().checked_sub(Duration::from_secs(121)).unwrap_or_else(Instant::now);
+        let age = at.elapsed().as_millis() as u64;
+        let ax = session.ax.as_ref().unwrap();
+        ax.state.lock().unwrap().asked_at = Some(at);
+        accept(&ax.state, dump(DumpKind::Additional, false), at);
+        let next = session.standalone_read(poll()).await.unwrap();
+        assert_eq!(next["request_id"], id);
+        assert_eq!(next["ax_state"], "additional_only");
+        assert!(next["suggested_actions"].as_array().unwrap().contains(&serde_json::json!("reask")));
+        assert!(next["ax_pending_ms"].as_u64().unwrap() >= age);
+        assert!(session.pending_read.as_ref().unwrap().1.all);
+
+        let ax = session.ax.as_ref().unwrap();
+        assert!(accept(&ax.state, dump(DumpKind::Initial, false), at + ANSWER_AT_LEAST));
+        for _ in 0..2 {
+            let start = tokio::time::Instant::now();
+            let ready = session.standalone_read(poll()).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert!(ready["elements"].is_array());
+            assert!(ready["age_ms"].is_number());
+            assert_eq!(ready["superseded"], false);
+            assert!(!ready.contains_key("state"));
+        }
+        let ax = session.ax.as_ref().unwrap();
+        accept(&ax.state, dump(DumpKind::Initial, false), at + ANSWER_AT_LEAST + Duration::from_secs(1));
+        let older = session.standalone_read(poll()).await.unwrap();
+        assert_eq!(older["seq"], 1);
+        assert_eq!(older["superseded"], true);
+        assert!(older["hint"].is_string());
+        assert!(rx.try_recv().is_err());
+        session.invalidate_readings();
+        assert_eq!(session.standalone_read(poll()).await.unwrap_err().code, "ax_request_expired");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn internal_read_never_passes_a_pending_ticket_off_as_a_screen() {
+        let (ax, _rx) = subscription();
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let failure = session.cmd_read(Default::default()).await.unwrap_err();
+        assert_eq!(failure.code, "ax_timeout");
+        assert_eq!(failure.extra["ax_pending"], true);
+        assert!(failure.hint.unwrap().contains("--reask"));
+        let again = session.cmd_read(Default::default()).await.unwrap_err();
+        assert_eq!(again.extra["request_id"], failure.extra["request_id"]);
+        let id = again.extra["request_id"].as_str().unwrap().to_owned();
+        session.retire_pending_ax();
+        assert!(session.ax.is_none());
+        let poll = ReadArgs { request_id: Some(id), ..Default::default() };
+        assert_eq!(session.standalone_read(poll).await.unwrap_err().code, "ax_request_expired");
+    }
+
+    #[tokio::test]
+    async fn late_reply_can_be_resumed_but_a_new_read_is_fresh() {
+        let (mut ax, mut rx) = subscription();
+        let at = ax.request().unwrap();
+        let id = ax.pending().unwrap().id;
+        let ready = at + ANSWER_AT_LEAST;
+        assert!(accept(&ax.state, dump(DumpKind::Initial, false), ready));
+        assert!(ax.pending().is_none());
+        assert_eq!(ax.request_or_join(Some(id)).unwrap(), at);
+        // A second, unsolicited initial must not replace the late answer.
+        assert!(accept(&ax.state, dump(DumpKind::Initial, false), ready + Duration::from_millis(1)));
+        assert_eq!(ax.seq(), 2);
+        assert!(ax.reply_freshness(1).unwrap().1);
+        assert_eq!(ax.wait_arrived(ready, Duration::ZERO).await.unwrap().0, 1);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+        assert!(rx.try_recv().is_err());
+        assert!(!ax.invalidate_request());
+        assert!(!ax.matches_request(id));
+        ax.request().unwrap();
+        assert_ne!(ax.pending().unwrap().id, id);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+    }
+
+    #[tokio::test]
+    async fn only_an_eligible_empty_initial_allows_a_retry() {
+        let (ax, _rx) = subscription();
+        let at = ax.request().unwrap();
+        let ready = at + ANSWER_AT_LEAST;
+        accept(&ax.state, dump(DumpKind::Initial, false), at);
+        accept(&ax.state, dump(DumpKind::Initial, true), at);
+        accept(&ax.state, dump(DumpKind::Additional, true), ready);
+        accept(&ax.state, dump(DumpKind::Other("other".into()), true), ready);
+        assert_eq!(ax.empty_count(), 0);
+        assert_eq!(ax.request().unwrap(), at);
+        assert!(accept(&ax.state, dump(DumpKind::Initial, true), ready));
+        assert_eq!(ax.empty_count(), 1);
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
+        ax.request().unwrap();
+        let later = ready + Duration::from_secs(15);
+        accept(&ax.state, dump(DumpKind::Initial, true), later);
+        assert_eq!(ax.empty_wait(), Duration::from_secs(15));
+        accept(&ax.state, dump(DumpKind::Initial, false), later);
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
+        assert!(ax.pending().is_none());
+        ax.request().unwrap();
+        assert!(ax.pending().is_some());
+    }
+
+    #[tokio::test]
+    async fn idle_gaps_cannot_authorize_a_service_restart() {
+        let (ax, _rx) = subscription();
+        let origin = Instant::now();
+        let empty = |start, end| {
+            ax.request().unwrap();
+            ax.state.lock().unwrap().asked_at = Some(origin + Duration::from_secs(start));
+            assert!(accept(&ax.state, dump(DumpKind::Initial, true), origin + Duration::from_secs(end)));
+        };
+        empty(0, 1);
+        empty(10, 11);
+        empty(20, 21);
+        assert_eq!(ax.empty_wait(), Duration::from_secs(2));
+        empty(100, 101);
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
+        empty(101, 108);
+        empty(108, 115);
+        assert_eq!(ax.empty_wait(), Duration::from_secs(14));
+        ax.invalidate_request();
+        assert_eq!(ax.empty_wait(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_empty_replies_without_lock_verification_leave_the_service_running() {
+        let (mut ax, mut rx) = subscription();
+        let (notify, changed) = watch::channel(0);
+        ax.changed = changed;
+        let state = ax.state.clone();
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let origin = Instant::now();
+        let phone = async {
+            for n in 0..3 {
+                assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+                let asked = origin + Duration::from_secs(n * 7);
+                state.lock().unwrap().asked_at = Some(asked);
+                assert!(accept(&state, dump(DumpKind::Initial, true), asked + Duration::from_secs(7)));
+                notify.send(n + 1).unwrap();
+            }
+        };
+        let (_, result) = tokio::join!(phone, session.standalone_read(Default::default()));
+        let failure = result.unwrap_err();
+        assert_eq!(failure.extra["ax_restart_skipped"], "lock state unknown");
+        assert!(failure.extra["phone_locked"].is_null());
+        assert_eq!(session.ax.as_ref().unwrap().empty_wait(), Duration::from_secs(14));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn undecodable_payload_offers_replacement_without_reissuing() {
+        let (ax, mut rx) = subscription();
+        ax.request().unwrap();
+        let id = ax.pending().unwrap().id;
+        ax.state.lock().unwrap().unparsed += 1;
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let out = session.standalone_read(Default::default()).await.unwrap();
+        assert_eq!(out["request_id"], id.to_string());
+        assert_eq!(out["ax_state"], "unparsed");
+        assert!(out["suggested_actions"].as_array().unwrap().contains(&serde_json::json!("reask")));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn observations_are_scoped_to_a_request_and_never_complete_it() {
+        let (ax, _rx) = subscription();
+        let at = ax.request().unwrap();
+        assert_eq!(ax.pending().unwrap().state, "waiting");
+        ax.state.lock().unwrap().unparsed += 1;
+        assert_eq!(ax.pending().unwrap().state, "unparsed");
+        assert_eq!(ax.request().unwrap(), at);
+        assert!(accept(&ax.state, dump(DumpKind::Initial, false), at + ANSWER_AT_LEAST));
+        ax.request().unwrap();
+        let next = ax.pending().unwrap();
+        assert_eq!(next.unparsed, 0);
+        assert_eq!(next.state, "waiting");
+    }
+
+    #[tokio::test]
+    async fn invalid_read_options_leave_pending_work_untouched() {
+        let (ax, mut rx) = subscription();
+        ax.request().unwrap();
+        let id = ax.pending().unwrap().id;
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        for args in [
+            ReadArgs { request_id: Some("bad".into()), ..Default::default() },
+            ReadArgs { request_id: Some(id.to_string()), reask: true, ..Default::default() },
+            ReadArgs { max_age_ms: Some(10), reask: true, ..Default::default() },
+            ReadArgs { max_age_ms: Some(10), request_id: Some(id.to_string()), ..Default::default() },
+        ] {
+            assert_eq!(session.cmd_read(args).await.unwrap_err().code, "invalid_argument");
+        }
+        assert!(session.ax.as_ref().unwrap().matches_request(id));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_an_empty_or_expired_request_never_starts_a_new_one() {
+        let (ax, mut rx) = subscription();
+        let at = ax.request().unwrap();
+        let id = ax.pending().unwrap().id;
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+        assert!(accept(&ax.state, dump(DumpKind::Initial, true), at + ANSWER_AT_LEAST));
+        // A later unsolicited tree cannot retroactively answer an empty request.
+        accept(&ax.state, dump(DumpKind::Initial, false), at + ANSWER_AT_LEAST + Duration::from_secs(1));
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        let poll = || ReadArgs { request_id: Some(id.to_string()), ..Default::default() };
+        let start = tokio::time::Instant::now();
+        assert_eq!(session.standalone_read(poll()).await.unwrap_err().code, "ax_empty");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        session.ax.as_ref().unwrap().state.lock().unwrap().closed = true;
+        assert_eq!(session.standalone_read(poll()).await.unwrap_err().code, "ax_request_expired");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closed_channel_cannot_be_resumed() {
+        let (ax, _rx) = subscription();
+        ax.request().unwrap();
+        let id = ax.pending().unwrap().id;
+        ax.state.lock().unwrap().closed = true;
+        assert!(ax.pending().is_none());
+        assert!(!ax.matches_request(id));
+        assert!(ax.request().is_err());
     }
 }

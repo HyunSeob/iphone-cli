@@ -57,7 +57,7 @@ enum Cmd {
         #[arg(long)]
         fix_wifi: bool,
     },
-    /// List the elements on screen.
+    /// List screen elements. A pending read exits with 3 and returns a request ID.
     Read {
         /// Only the foreground app's elements.
         #[arg(long)]
@@ -74,6 +74,12 @@ enum Cmd {
         /// Accept a reading up to this many milliseconds old.
         #[arg(long)]
         max_age: Option<u64>,
+        /// Wait up to 14 seconds for the same first pass, returning as soon as it arrives.
+        #[arg(long, conflicts_with_all = ["max_age", "reask"])]
+        request_id: Option<String>,
+        /// Replace the outstanding request. Can interrupt a slow tree.
+        #[arg(long, conflicts_with = "max_age")]
+        reask: bool,
     },
     /// Find elements matching a selector.
     Find {
@@ -256,6 +262,9 @@ fn print(value: &Value, human_out: bool, cmd: &str) {
 }
 
 fn exit_code(value: &Value) -> i32 {
+    if value["outcome"] == "pending" {
+        return 3;
+    }
     if value["ok"] == true {
         return 0;
     }
@@ -412,9 +421,10 @@ async fn run(cli: Cli) -> i32 {
             return exit_code(&v);
         }
         Cmd::Doctor { no_touch_test, fix_wifi } => ("doctor", json!({ "no_touch_test": no_touch_test, "fix_wifi": fix_wifi })),
-        Cmd::Read { app, all, full, raw, max_age } => (
+        Cmd::Read { app, all, full, raw, max_age, request_id, reask } => (
             "read",
-            json!({ "app": app, "all": all, "full": full, "raw": raw, "max_age_ms": max_age }),
+            json!({ "app": app, "all": all, "full": full, "raw": raw, "max_age_ms": max_age,
+                "request_id": request_id, "reask": reask }),
         ),
         Cmd::Find { selector, all } => ("find", json!({ "selector": selector, "all": all })),
         Cmd::Tap { target, long, double, no_wait } => {
@@ -549,6 +559,12 @@ async fn run(cli: Cli) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_is_not_a_completed_shell_read() {
+        assert_eq!(exit_code(&json!({"ok": true, "outcome": "pending"})), 3);
+        assert_eq!(exit_code(&json!({"ok": true, "outcome": "done"})), 0);
+    }
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

@@ -251,8 +251,8 @@ fn front_checks(
                     .status("fail")
                     .detail(why.clone())
                     .action(
-                        "화면 읽기 응답이 없습니다(폰의 화면 읽기 서비스 axauditd). iph가 그 서비스를 다시 띄웠거나 2분 안에 다시 띄웁니다. 잠시 뒤 `iph doctor`를 다시 실행하고, 계속되면 폰을 재시동하세요.",
-                        "No answer from the phone's screen reading (its axauditd service). iph has restarted it or will within 2 minutes. Run `iph doctor` again shortly; if it keeps failing, restart the phone.",
+                        "화면을 읽지 못했습니다. `iph read`로 이어 기다리세요. 요청 유실이 의심될 때만 `iph read --reask`로 새로 요청하세요.",
+                        "Could not read the screen. Continue with `iph read`. Use `iph read --reask` only if you suspect the reply was lost.",
                     ),
             );
         }

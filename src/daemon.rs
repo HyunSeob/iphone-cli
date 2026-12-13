@@ -59,7 +59,7 @@ fn log(msg: &str) {
 async fn dispatch(s: &mut Session, cmd: &str, args: &Value) -> Res {
     s.refresh_connection();
     match cmd {
-        "read" => Box::pin(s.cmd_read(parse_args(args)?)).await,
+        "read" => Box::pin(s.standalone_read(parse_args(args)?)).await,
         "find" => Box::pin(s.cmd_find(parse_args(args)?)).await,
         "tap" => Box::pin(s.cmd_tap(parse_args(args)?)).await,
         "swipe" => Box::pin(s.cmd_swipe(parse_args(args)?)).await,
@@ -191,10 +191,16 @@ async fn handle(stream: ipc::Stream, shared: Arc<Shared>) -> Result<()> {
                     )))
                 }
             };
-            if let Err(f) = &result {
-                log(&format!("{cmd} -> {} {}", f.outcome.as_str(), f.code));
-            }
-            events::record("daemon.command", if result.is_ok() { "ok" } else { "error" }, started.elapsed().as_millis(),
+            let status = match &result {
+                Ok(fields) if fields.get("state").and_then(Value::as_str) == Some("pending") => "pending",
+                Ok(_) => "ok",
+                Err(f) if f.extra.contains_key("ax_pending") => "pending",
+                Err(f) => {
+                    log(&format!("{cmd} -> {} {}", f.outcome.as_str(), f.code));
+                    "error"
+                }
+            };
+            events::record("daemon.command", status, started.elapsed().as_millis(),
                 json!({ "udid": shared.udid, "command": cmd, "error": result.as_ref().err().map(|f| f.error_json()) }));
             let reply = envelope(result, started);
             session.close_input_if_unheld().await;

@@ -54,8 +54,8 @@ pub struct DaemonConfig {
     /// count without it, so it is off: the video is megabits a second through
     /// the same tunnel as everything else.
     pub screen_video: bool,
-    /// When the phone's accessibility daemon stops answering, end it so the
-    /// phone starts a new one, and read again.
+    /// Allow restarting the phone's accessibility daemon after repeated
+    /// empty first passes. A quiet connection may still be working.
     pub restart_accessibility: bool,
     /// End a recording after this many seconds. The phone's video is up to
     /// 6 Mbit/s, so 30 minutes is up to 1.4 GB, and a recording nobody

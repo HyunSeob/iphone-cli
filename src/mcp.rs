@@ -56,11 +56,15 @@ fn tools() -> Vec<Value> {
         tool(
             "iph_read",
             "Read the iPhone's current screen as a list of elements (id, role, label, value, frame in points, traits, enabled). \
-             Read before acting; coordinates and labels come from here. Only on-screen elements unless all=true.",
+             Read before acting; coordinates and labels come from here. Only on-screen elements unless all=true. \
+             If state=pending, there is no screen yet. Call iph_read with the returned request_id to keep waiting. \
+             This retrieves the result when ready. Never infer a hang from silence alone.",
             json!({
                 "app": { "type": "boolean", "description": "Only the foreground app's elements." },
                 "all": { "type": "boolean", "description": "Include elements outside the screen." },
                 "full": { "type": "boolean", "description": "Wait ~0.6 s more for accessibility identifiers." },
+                "request_id": { "type": "string", "description": "Wait up to 14 seconds for the same first pass. Returns promptly when ready. Do not combine with reask or max_age_ms." },
+                "reask": { "type": "boolean", "description": "Replace a possibly lost request. Can interrupt a slow tree. Do not combine with max_age_ms." },
                 "max_age_ms": { "type": "integer", "description": "Accept a cached reading this recent instead of asking the phone (a fresh read takes about 1.2 s)." },
             }),
             &[],
@@ -327,6 +331,35 @@ fn offered(only: &[String]) -> Vec<Value> {
         .collect()
 }
 
+fn read_hint(result: &mut Value) {
+    if matches!(result["error"]["code"].as_str(), Some("ax_request_expired" | "ax_empty")) {
+        result["error"]["hint"] = json!("Call iph_read without request_id to read the current screen.");
+        return;
+    }
+    let pending = result["state"] == "pending";
+    if !pending && result["ax_pending"] != true {
+        return;
+    }
+    let Some(id) = result["request_id"].as_str() else { return };
+    let next = json!({"request_id": id});
+    let context = match result["ax_state"].as_str() {
+        Some("additional_only") => "Only supplementary data arrived. ",
+        Some("unparsed") => "An AX payload could not be decoded. ",
+        _ => "",
+    };
+    let lock_hint = if result.get("phone_locked").is_some_and(Value::is_null) {
+        "The phone's lock state is unverified. "
+    } else { "" };
+    let hint = json!(format!(
+        "{context}{lock_hint}Call iph_read with {next} to keep waiting. Tap/find share this request. Check the result before retrying input. If loss is suspected, iph_read with {{\"reask\":true}} replaces the request and can interrupt a slow tree."
+    ));
+    if pending {
+        result["hint"] = hint;
+    } else if result["error"].is_object() {
+        result["error"]["hint"] = hint;
+    }
+}
+
 async fn handle(udid: &str, only: &[String], msg: &Value) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str())?;
     // Notifications carry no id and get no answer.
@@ -361,7 +394,10 @@ async fn handle(udid: &str, only: &[String], msg: &Value) -> Option<Value> {
                 return Some(error(id, -32602, "this server does not offer that tool"));
             }
             let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-            let result = call(udid, name, args).await;
+            let mut result = call(udid, name, args).await;
+            if only.is_empty() || only.iter().any(|n| n == "read" || n == "iph_read") {
+                read_hint(&mut result);
+            }
             let is_error = result["ok"] != true;
             response(
                 id,
@@ -401,6 +437,42 @@ pub async fn serve(udid: String, only: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_hints_cover_both_read_and_input_failures() {
+        let mut result = json!({"ok":false, "ax_pending":true, "request_id":"abc",
+            "ax_state":"additional_only", "error":{"hint":"CLI"}});
+        read_hint(&mut result);
+        let hint = result["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("supplementary") && hint.contains("abc") && hint.contains("reask"));
+        assert_eq!(result["ok"], false);
+        let mut result = json!({"ok":true, "state":"pending", "request_id":"abc",
+            "ax_state":"unparsed", "phone_locked":null});
+        read_hint(&mut result);
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("iph_read") && hint.contains("decoded") && hint.contains("unverified"));
+        assert_eq!(result["ok"], true);
+    }
+
+    #[test]
+    fn completed_or_expired_tickets_point_to_a_fresh_mcp_read() {
+        for code in ["ax_request_expired", "ax_empty"] {
+            let mut result = json!({"ok": false, "error": {"code": code}});
+            read_hint(&mut result);
+            assert!(result["error"]["hint"].as_str().unwrap().contains("iph_read without request_id"));
+        }
+    }
+
+    #[test]
+    fn read_exposes_only_two_request_controls() {
+        let read = tools().into_iter().find(|t| t["name"] == "iph_read").unwrap();
+        let props = read["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(props["request_id"]["type"], "string");
+        assert_eq!(props["reask"]["type"], "boolean");
+        for key in ["async", "status", "resume", "wait_ms", "follow"] {
+            assert!(!props.contains_key(key));
+        }
+    }
 
     #[test]
     fn launch_offers_arguments_and_environment() {
