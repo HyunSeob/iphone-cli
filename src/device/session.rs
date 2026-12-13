@@ -1,6 +1,8 @@
 //! Everything the daemon holds open for one phone: the tunnel, the
 //! accessibility subscription and the touch-input session.
 
+mod bundles;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -116,6 +118,7 @@ pub struct Session {
     /// quiet moment (`sweep`).
     abandoned: Vec<(InputSession, Option<Tunnel>)>,
     apps: Option<Vec<AppListEntry>>,
+    bundle_ids: bundles::Cache,
     /// The screen of the last complete reading: its size in points, and the
     /// display in use then.
     pub(crate) last_screen: Option<Canvas>,
@@ -248,6 +251,7 @@ impl Session {
             input_suspect: false,
             abandoned: Vec::new(),
             apps: None,
+            bundle_ids: Default::default(),
             last_screen: None,
             stale_before: None,
             connects: 0,
@@ -376,6 +380,8 @@ impl Session {
         // Its video is stopped once a tunnel is up again (`reap_media`).
         drop(self.recorder.end(&format!("the connection to the phone was reset: {cause}")));
         self.ax = None;
+        self.apps = None;
+        self.bundle_ids.clear();
         self.displays = None;
     }
 
@@ -1073,27 +1079,11 @@ impl Session {
 
     pub async fn list_apps(&mut self, refresh: bool) -> Res<Vec<AppListEntry>> {
         if refresh || self.apps.is_none() {
-            // The plain `listapps` call gets no answer on iOS 27; the phone
-            // advertises a streaming list instead. Use whichever is on offer.
-            let streams = self.ensure_tunnel().await?.rsd.services.get(APP_SERVICE).is_some_and(|svc| {
-                svc.features
-                    .as_ref()
-                    .is_some_and(|f| f.iter().any(|x| x == "com.apple.coredevice.feature.streamapplist"))
-            });
-            let mut svc = self.app_service().await?;
-            let apps: Vec<AppListEntry> = if streams {
-                use futures_util::TryStreamExt;
-                bounded(
-                    "stream app list",
-                    30,
-                    svc.stream_apps(true, true, false, false, true).try_collect(),
-                )
-                .await
-            } else {
-                bounded("list apps", 30, svc.list_apps(true, true, false, false, true)).await
-            }
-            .map_err(|e| Fail::not_sent("apps_failed", e))?;
+            let streams = streams_apps(self.ensure_tunnel().await?);
+            let apps = fetch_apps(self.app_service().await?, streams).await
+                .map_err(|e| Fail::not_sent("apps_failed", e))?;
             self.apps = Some(apps);
+            self.bundle_ids.clear();
         }
         Ok(self.apps.clone().unwrap_or_default())
     }
@@ -1104,6 +1094,22 @@ impl Session {
         bounded("screenshot", 20, svc.take_screenshot(display.as_ref().map(|d| d.unique_id.as_str()), ImageFormat::Png))
             .await
             .map_err(|e| Fail::not_sent("screenshot_failed", e))
+    }
+}
+
+// iOS 27 advertises a streaming list and never answers plain listapps.
+fn streams_apps(tunnel: &Tunnel) -> bool {
+    tunnel.rsd.services.get(APP_SERVICE).is_some_and(|svc| {
+        svc.features.as_ref().is_some_and(|f| f.iter().any(|x| x == "com.apple.coredevice.feature.streamapplist"))
+    })
+}
+
+async fn fetch_apps(mut svc: AppServiceClient<Box<dyn ReadWrite>>, streams: bool) -> Result<Vec<AppListEntry>, String> {
+    if streams {
+        use futures_util::TryStreamExt;
+        bounded("stream app list", 30, svc.stream_apps(true, true, false, false, true).try_collect()).await
+    } else {
+        bounded("list apps", 30, svc.list_apps(true, true, false, false, true)).await
     }
 }
 
