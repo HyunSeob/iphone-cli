@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    actions::{LaunchArgs, ScrollArgs},
-    ax::tree::BuildOptions,
+    actions::LaunchArgs,
+    ax::tree::{BuildOptions, Screen},
     device::{
         ax, conn, wifi,
         session::{Fresh, Session},
@@ -458,6 +458,74 @@ async fn transport_checks(s: &mut Session, checks: &mut Vec<Check>) -> Transport
     Transport { connection: route.ok(), facts }
 }
 
+// Settings exposes the sidebar as aligned buttons, without a scroll container.
+// Require a column spanning the drag and a separate detail pane across the center.
+fn sidebar_x(screen: &Screen) -> Option<f64> {
+    let mid = screen.width / 2.0;
+    let rows = screen.elements.iter()
+        .filter(|e| e.on_screen && e.role == "button")
+        .filter_map(|e| e.frame)
+        .filter(|r| r.x >= 0.0 && r.x + r.w < mid && r.w > r.h);
+    for row in rows.clone().filter(|r| r.y <= screen.height * 0.32) {
+        let mut aligned = rows.clone().filter(|r| r.x == row.x && r.w == row.w);
+        if aligned.clone().count() >= 3
+            && aligned.any(|r| r.y + r.h >= screen.height * 0.68)
+            && screen.elements.iter().filter_map(|e| e.frame)
+                .any(|r| r.x >= row.x + row.w && r.x <= mid && r.x + r.w > mid)
+        {
+            return Some(row.center().0);
+        }
+    }
+    None
+}
+
+async fn check_touch(
+    mut scroll: impl AsyncFnMut(&'static str, Option<f64>) -> Res<(bool, Option<Screen>)>,
+) -> Check {
+    let check = Check::new("touch_input", true);
+    let mut x = None;
+    loop {
+        // At the end of a list only the opposite direction can move.
+        let mut sidebar = None;
+        for (there, back) in [("down", "up"), ("up", "down")] {
+            match scroll(there, x).await {
+                Ok((true, _)) => {
+                    let _ = scroll(back, x).await;
+                    return if x.is_some() {
+                        check.detail("the Settings sidebar moved after the center did not")
+                    } else if there == "up" {
+                        check.detail("the first drag did not move the screen; the second did")
+                    } else {
+                        check
+                    };
+                }
+                Ok((false, Some(screen))) => {
+                    if x.is_none() && there == "up" {
+                        sidebar = sidebar_x(&screen);
+                    }
+                }
+                Ok((false, None)) => return check.status("fail").detail("could not read the screen after the drag").action(
+                    "설정 화면이 보이는지 확인하고 다시 시도하세요.",
+                    "Make sure Settings is visible and try again.",
+                ),
+                Err(f) => {
+                    let mut failed = check.status("fail").detail(f.message);
+                    failed.user_action = f.hint;
+                    return failed;
+                }
+            }
+        }
+        if sidebar.is_none() {
+            break;
+        }
+        x = sidebar;
+    }
+    check.status("fail").detail("the drags were sent but no screen change was observed").action(
+        "설정에서 스크롤할 수 있는 긴 목록을 열고 다시 시도하세요. 계속 움직이지 않으면 설정 → 개발자 → 'UI 자동화 활성화'를 확인하세요.",
+        "Open a long, scrollable list in Settings and try again. If it still does not move, check Settings → Developer → Enable UI Automation.",
+    )
+}
+
 pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
     let mut checks: Vec<Check> = Vec::new();
     let skip = |name: &'static str, required: bool, why: &str| {
@@ -627,37 +695,7 @@ pub async fn run(s: &mut Session, args: DoctorArgs) -> Res {
     if args.no_touch_test {
         checks.push(skip("touch_input", true, "--no-touch-test"));
     } else if tree_ok {
-        // Down and back; if down does nothing (the list may be at its end, or
-        // the first drag of a new session was lost), up and back.
-        let mut verdict: Option<Check> = None;
-        let mut last_detail = String::new();
-        for (there, back) in [("down", "up"), ("up", "down")] {
-            let moved = s
-                .cmd_scroll(ScrollArgs { direction: there.into(), until: None, max: None })
-                .await;
-            match &moved {
-                Ok(r) if r.get("screen_changed").and_then(|v| v.as_bool()) == Some(true) => {
-                    // Put the list back where it was.
-                    let _ = s
-                        .cmd_scroll(ScrollArgs { direction: back.into(), until: None, max: None })
-                        .await;
-                    let mut check = Check::new("touch_input", true);
-                    if there == "up" {
-                        check = check.detail("the first drag did not move the screen; the second did");
-                    }
-                    verdict = Some(check);
-                    break;
-                }
-                Ok(_) => last_detail = "the drags were sent but the screen did not move".to_string(),
-                Err(f) => last_detail = f.message.clone(),
-            }
-        }
-        checks.push(verdict.unwrap_or_else(|| {
-            Check::new("touch_input", true).status("fail").detail(last_detail).action(
-                "설정 → 개발자 → 'UI 자동화 활성화'를 켜고 다시 시도하세요. 그래도 안 되면 폰을 재시동하세요.",
-                "Turn on Settings → Developer → Enable UI Automation and try again. If it still fails, restart the phone.",
-            )
-        }));
+        checks.push(check_touch(async |direction, x| s.scroll_step_at(direction, x).await).await);
     } else {
         checks.push(skip("touch_input", true, "no accessibility tree"));
     }
@@ -703,6 +741,101 @@ fn report(s: &Session, checks: Vec<Check>, connection: Option<String>) -> crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #17: iPad mini 6, 27.2.1, Display & Brightness. Only the sidebar scrolls.
+    fn split_settings() -> Screen {
+        let rows: Vec<_> = (0..12).map(|i| json!({
+            "id": i.to_string(), "role": "button",
+            "frame": {"x": 16, "y": 283.5 + 49.5 * i as f64, "w": 264, "h": 49.5}
+        })).collect();
+        let mut screen: Screen = serde_json::from_value(json!({
+            "width": 744, "height": 1133, "apps": [{"pid": 1}], "elements": rows
+        })).unwrap();
+        screen.elements.push(serde_json::from_value(json!({
+            "id": "detail", "role": "switch", "frame": {"x": 336, "y": 194.5, "w": 368, "h": 28}
+        })).unwrap());
+        screen
+    }
+
+    #[test]
+    fn sidebar_needs_a_separate_detail_and_uses_the_observed_column_width() {
+        let mut screen = split_settings();
+        for e in &mut screen.elements {
+            if e.role == "button" {
+                e.frame.as_mut().unwrap().w = 240.0;
+            }
+        }
+        assert_eq!(sidebar_x(&screen), Some(136.0));
+        screen.elements.pop();
+        assert_eq!(sidebar_x(&screen), None);
+    }
+
+    #[tokio::test]
+    async fn touch_retries_an_unchanged_detail_in_the_sidebar_and_returns() {
+        let mut calls = Vec::new();
+        let check = check_touch(async |direction, x| {
+            calls.push((direction, x));
+            Ok((x == Some(148.0), Some(split_settings())))
+        }).await;
+        assert_eq!(check.status, "ok");
+        assert_eq!(calls, [("down", None), ("up", None), ("down", Some(148.0)), ("up", Some(148.0))]);
+    }
+
+    #[tokio::test]
+    async fn touch_single_column_keeps_center_and_requires_movement() {
+        let mut phone = split_settings();
+        phone.width = 390.0;
+        phone.elements.pop();
+        for e in &mut phone.elements {
+            e.frame.as_mut().unwrap().w = 358.0;
+        }
+        for moves_up in [false, true] {
+            let mut calls = Vec::new();
+            let check = check_touch(async |direction, x| {
+                assert_eq!(x, None);
+                calls.push(direction);
+                Ok((moves_up && direction == "up", Some(phone.clone())))
+            }).await;
+            if moves_up {
+                assert_eq!(check.status, "ok");
+                assert_eq!(calls, ["down", "up", "down"]);
+            } else {
+                assert_eq!(check.status, "fail");
+                assert_eq!(calls, ["down", "up"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn touch_stops_after_one_sidebar_attempt_in_each_direction() {
+        let mut calls = Vec::new();
+        let check = check_touch(async |direction, x| {
+            calls.push((direction, x));
+            assert!(calls.len() <= 4);
+            Ok((false, Some(split_settings())))
+        }).await;
+        assert_eq!(check.status, "fail");
+        assert_eq!(calls.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn touch_unreadable_after_drag_is_not_an_unchanged_screen() {
+        let check = check_touch(async |_, _| Ok((false, None))).await;
+        assert_eq!(check.status, "fail");
+        assert!(check.detail.unwrap().contains("could not read"));
+    }
+
+    #[tokio::test]
+    async fn touch_preserves_input_errors() {
+        let mut calls = 0;
+        let check = check_touch(async |_, _| {
+            calls += 1;
+            Err(crate::reply::Fail::unknown("input_failed", "HID failed"))
+        }).await;
+        assert_eq!(check.status, "fail");
+        assert_eq!(check.detail.as_deref(), Some("HID failed"));
+        assert_eq!(calls, 1);
+    }
 
     #[tokio::test]
     async fn doctor_reuses_remote_tunnel_and_requires_real_services_and_input() {
