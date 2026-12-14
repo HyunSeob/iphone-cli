@@ -29,7 +29,7 @@ use super::{
 };
 use crate::paths;
 
-pub(crate) async fn load_record(udid: &str) -> Option<RpPairingFile> {
+async fn load_record(udid: &str) -> Option<RpPairingFile> {
     RpPairingFile::read_from_file(paths::remote_pairing_record(udid))
         .await
         .ok()
@@ -49,15 +49,13 @@ pub(crate) fn rejected(e: &anyhow::Error) -> bool {
     e.downcast_ref::<RecordRejected>().is_some()
 }
 
-/// Pair over `provider` (USB or same-Wi-Fi lockdown) and save the record.
+/// Pair over `provider` (USB or same-Wi-Fi lockdown) without persisting an unverified record.
 /// A new identifier is random so two computers never share a slot on the
 /// phone; re-pairing keeps the old one so the phone replaces its entry.
 pub(crate) async fn pair(
-    udid: &str,
     provider: &dyn IdeviceProvider,
     identifier: Option<String>,
 ) -> Result<RpPairingFile> {
-    let path = paths::remote_pairing_record(udid);
     let service = step(
         "RemotePairing lockdown service",
         RemotePairingLockdownService::connect(provider),
@@ -74,12 +72,6 @@ pub(crate) async fn pair(
         client.connect(&mut record, || async { "000000".to_string() }),
     )
     .await?;
-    paths::write_private_atomic(
-        &paths::state_dir(),
-        &format!("{udid}.rppair"),
-        &record.to_bytes(),
-    )
-    .with_context(|| format!("cannot save {}", path.display()))?;
     Ok(record)
 }
 
