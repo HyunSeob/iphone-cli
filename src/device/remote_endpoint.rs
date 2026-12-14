@@ -24,12 +24,20 @@ impl Drop for Browser {
     }
 }
 
-pub(crate) async fn discover(udid: &str, address: WifiAddress) -> Result<RemoteAddress> {
-    if let Ok(value) = std::env::var("IPH_REMOTE_PAIRING_PORT") {
-        let endpoint = RemoteAddress {
-            address,
-            port: value.parse().context("invalid RemotePairing port")?,
-        };
+pub(crate) fn configured_port() -> Result<Option<NonZeroU16>> {
+    std::env::var("IPH_REMOTE_PAIRING_PORT")
+        .ok()
+        .map(|value| value.parse().context("invalid RemotePairing port"))
+        .transpose()
+}
+
+pub(crate) async fn discover(
+    udid: &str,
+    address: WifiAddress,
+    port: Option<NonZeroU16>,
+) -> Result<RemoteAddress> {
+    if let Some(port) = port {
+        let endpoint = RemoteAddress { address, port };
         remote::preflight(endpoint).await?;
         return Ok(endpoint);
     }
