@@ -113,7 +113,7 @@ pub async fn run(udid: &str, args: Args) -> Res {
                 &state,
                 udid,
                 remote_endpoint::discover(udid, args.ip, port),
-                async |identifier| pair_local(udid, identifier).await,
+                async |saved| pair_local(&state, udid, saved).await,
                 open_remote,
             ))
             .await
@@ -141,7 +141,7 @@ async fn register_remote(
     state: &Path,
     udid: &str,
     discover: impl Future<Output = anyhow::Result<RemoteAddress>>,
-    pair: impl AsyncFnOnce(Option<String>) -> Res<RpPairingFile>,
+    pair: impl AsyncFnOnce(Option<RpPairingFile>) -> Res<RpPairingFile>,
     mut open: impl AsyncFnMut(RemoteAddress, &mut RpPairingFile) -> anyhow::Result<Identity>,
 ) -> Res {
     let failed = |code: &str, e: anyhow::Error| Fail::not_sent(code, format!("{e:#}"));
@@ -160,14 +160,17 @@ async fn register_remote(
     };
     // Some devices reset even discovery's handshake until lockdown has paired.
     // Keep discovery lazy, including when the caller supplied an explicit port.
-    let (endpoint, identity, pending) = if let Some(bytes) = &previous {
-        let mut record = RpPairingFile::from_bytes(bytes)
-            .map_err(|e| failed("remote_pairing_failed", e.into()))?;
+    // A malformed plist can be repaired over trusted lockdown. Keep its
+    // original bytes until both the tunnel and the address commit succeed.
+    let saved = previous
+        .as_deref()
+        .and_then(|bytes| RpPairingFile::from_bytes(bytes).ok());
+    let (endpoint, identity, pending) = if let Some(mut record) = saved {
         let endpoint = discover.await.map_err(unreachable)?;
         match open(endpoint, &mut record).await {
             Ok(identity) => (endpoint, identity, None),
             Err(e) if remote::rejected(&e) => {
-                let mut replacement = pair(Some(record.identifier)).await?;
+                let mut replacement = pair(Some(record)).await?;
                 let identity = open(endpoint, &mut replacement)
                     .await
                     .map_err(unreachable)?;
@@ -204,10 +207,31 @@ async fn register_remote(
             ),
         });
     }
+    if pending.is_some() {
+        let _ = std::fs::remove_file(state.join(format!("{name}.pending-id")));
+    }
     result
 }
 
-async fn pair_local(udid: &str, identifier: Option<String>) -> Res<RpPairingFile> {
+// Reserve only a random identifier, never an unverified signing key. Failed
+// registrations can reuse the same device slot without sharing it across hosts.
+fn first_record(state: &Path, udid: &str) -> anyhow::Result<RpPairingFile> {
+    let name = format!("{udid}.rppair.pending-id");
+    let id = match std::fs::read_to_string(state.join(&name)) {
+        Ok(value) => uuid::Uuid::parse_str(&value)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let id = uuid::Uuid::new_v4();
+            paths::write_private_atomic(state, &name, id.to_string().as_bytes())?;
+            id
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut record = RpPairingFile::generate(conn::LABEL);
+    record.identifier = id.to_string().to_uppercase();
+    Ok(record)
+}
+
+async fn pair_local(state: &Path, udid: &str, saved: Option<RpPairingFile>) -> Res<RpPairingFile> {
     let failed = |code: &str, e: anyhow::Error| Fail::not_sent(code, format!("{e:#}"));
     let route = conn::route(udid).await.map_err(|e| {
         failed("remote_pairing_unpaired", e).hint(t(
@@ -220,7 +244,11 @@ async fn pair_local(udid: &str, identifier: Option<String>) -> Res<RpPairingFile
         None => identity::identify(&*route.provider).await?,
     };
     check_identity(udid, &local)?;
-    remote::pair(&*route.provider, identifier)
+    let record = match saved {
+        Some(record) => record,
+        None => first_record(state, udid).map_err(|e| failed("connection_save_failed", e))?,
+    };
+    remote::pair(&*route.provider, record)
         .await
         .map_err(|e| failed("remote_pairing_failed", e))
 }
@@ -266,7 +294,7 @@ mod tests {
                     Ok(endpoint)
                 },
                 async |id| {
-                    assert_eq!(id, None);
+                    assert!(id.is_none());
                     assert!(!paired.replace(true));
                     Ok(RpPairingFile::generate("test"))
                 },
@@ -302,7 +330,11 @@ mod tests {
             }
         };
         let discover = || remote_endpoint::discover("TEST", ip, Some(port));
-        let (before, ()) = tokio::join!(discover(), serve());
+        let timeout = std::time::Duration::from_secs(5);
+        let (before, ()) =
+            tokio::time::timeout(timeout, async { tokio::join!(discover(), serve()) })
+                .await
+                .unwrap();
         assert!(before.is_err());
 
         let dir = std::env::temp_dir().join(format!("iph-port-{}", uuid::Uuid::new_v4()));
@@ -319,7 +351,10 @@ mod tests {
                 Ok(identity("TEST"))
             },
         );
-        let (result, ()) = tokio::join!(registration, serve());
+        let (result, ()) =
+            tokio::time::timeout(timeout, async { tokio::join!(registration, serve()) })
+                .await
+                .unwrap();
         result.unwrap();
         let saved: RemoteAddress = std::fs::read_to_string(dir.join("TEST.remote"))
             .unwrap()
@@ -371,16 +406,12 @@ mod tests {
         let bytes = RpPairingFile::generate("test").to_bytes();
         let path = dir.join("TEST.rppair");
         paths::write_private_atomic(&dir, "TEST.rppair", &bytes).unwrap();
-        for scenario in ["discovery", "timeout", "success", "corrupt"] {
-            if scenario == "corrupt" {
-                std::fs::write(&path, b"invalid").unwrap();
-            }
+        for scenario in ["discovery", "timeout", "success"] {
             let before = std::fs::read(&path).unwrap();
             let result = register_remote(
                 &dir,
                 "TEST",
                 async {
-                    assert_ne!(scenario, "corrupt");
                     anyhow::ensure!(scenario != "discovery", "reset");
                     Ok(vpn())
                 },
@@ -395,6 +426,96 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrong_vpn_peer_cannot_rotate_the_trusted_devices_key() {
+        use idevice::remote_pairing::errors::RemotePairingError;
+        let dir = std::env::temp_dir().join(format!("iph-wrong-{}", uuid::Uuid::new_v4()));
+        let old = RpPairingFile::generate("test");
+        paths::write_private_atomic(&dir, "TEST.rppair", &old.to_bytes()).unwrap();
+        let mut device_key = old.public_key_bytes();
+        let address = dir.join("TEST.remote");
+        std::fs::write(&address, "192.0.2.1").unwrap();
+
+        let result = register_remote(
+            &dir,
+            "TEST",
+            async { Ok(vpn()) },
+            async |saved| {
+                let record = saved.unwrap();
+                assert_eq!(record.identifier, old.identifier);
+                let verify = if device_key == record.public_key_bytes() {
+                    Ok(())
+                } else {
+                    Err(RemotePairingError::PairVerifyFailed.into())
+                };
+                remote::require_local_rejection(verify)
+                    .map_err(|e| Fail::not_sent("remote_pairing_failed", e.to_string()))?;
+                let replacement = RpPairingFile::generate("test");
+                device_key = replacement.public_key_bytes();
+                Ok(replacement)
+            },
+            async |_, _| Err(anyhow::anyhow!("wrong peer").context(remote::RecordRejected)),
+        )
+        .await
+        .unwrap_err();
+        assert!(result.message.contains("still accepts"));
+        let saved = RpPairingFile::read_from_file(dir.join("TEST.rppair"))
+            .await
+            .unwrap();
+        assert_eq!(saved.public_key_bytes(), device_key);
+        assert_eq!(device_key, old.public_key_bytes());
+        assert_eq!(std::fs::read_to_string(address).unwrap(), "192.0.2.1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_bootstrap_reuses_the_slot_and_preserves_missing_or_corrupt_records() {
+        for corrupt in [false, true] {
+            let dir = std::env::temp_dir().join(format!("iph-retry-{}", uuid::Uuid::new_v4()));
+            let path = dir.join("TEST.rppair");
+            if corrupt {
+                paths::write_private_atomic(&dir, "TEST.rppair", b"truncated").unwrap();
+            }
+            let mut ids = Vec::new();
+            for success in [false, true] {
+                let result = register_remote(
+                    &dir,
+                    "TEST",
+                    async {
+                        anyhow::ensure!(success, "no endpoint");
+                        Ok(vpn())
+                    },
+                    async |saved| {
+                        assert!(saved.is_none());
+                        let record = first_record(&dir, "TEST").unwrap();
+                        ids.push(record.identifier.clone());
+                        Ok(record)
+                    },
+                    async |_, _| Ok(identity("TEST")),
+                )
+                .await;
+                assert_eq!(result.is_ok(), success);
+                if !success {
+                    assert_eq!(
+                        std::fs::read(&path).ok(),
+                        corrupt.then(|| b"truncated".to_vec())
+                    );
+                    assert!(!dir.join("TEST.remote").exists());
+                }
+            }
+            assert_eq!(ids[0], ids[1]);
+            assert_eq!(
+                RpPairingFile::read_from_file(path)
+                    .await
+                    .unwrap()
+                    .identifier,
+                ids[0]
+            );
+            assert!(!dir.join("TEST.rppair.pending-id").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -414,7 +535,7 @@ mod tests {
                 "TEST",
                 async { Ok(vpn()) },
                 async |id| {
-                    assert_eq!(id.as_deref(), Some(old.identifier.as_str()));
+                    assert_eq!(id.unwrap().public_key_bytes(), old.public_key_bytes());
                     Ok(RpPairingFile::generate("test"))
                 },
                 async |_, record| {

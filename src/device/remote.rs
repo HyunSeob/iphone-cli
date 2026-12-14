@@ -49,12 +49,21 @@ pub(crate) fn rejected(e: &anyhow::Error) -> bool {
     e.downcast_ref::<RecordRejected>().is_some()
 }
 
-/// Pair over `provider` (USB or same-Wi-Fi lockdown) without persisting an unverified record.
-/// A new identifier is random so two computers never share a slot on the
-/// phone; re-pairing keeps the old one so the phone replaces its entry.
+/// A different VPN peer can reject a perfectly good key. Only a rejection
+/// from the selected device's trusted lockdown service authorizes rotation.
+pub(crate) fn require_local_rejection(result: Result<(), IdeviceError>) -> Result<()> {
+    match result {
+        Ok(()) => {
+            bail!("the selected device still accepts the saved key; check the VPN address and port")
+        }
+        Err(IdeviceError::RemotePairing(RemotePairingError::PairVerifyFailed)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) async fn pair(
     provider: &dyn IdeviceProvider,
-    identifier: Option<String>,
+    mut record: RpPairingFile,
 ) -> Result<RpPairingFile> {
     let service = step(
         "RemotePairing lockdown service",
@@ -62,14 +71,20 @@ pub(crate) async fn pair(
     )
     .await?;
     let mut client = service.into_client(conn::LABEL)?;
-    let mut record = RpPairingFile::generate(conn::LABEL);
-    record.identifier =
-        identifier.unwrap_or_else(|| uuid::Uuid::new_v4().to_string().to_uppercase());
-    // The phone answers pair-setup only after a pair-verify attempt failed.
-    // An iPhone shows no PIN here; SRP then uses the default one.
+    // connect() would run pair-setup on *any* verification error, including
+    // transport errors. Only proceed on an explicit pair-verify rejection.
+    step(
+        "RemotePairing lockdown handshake",
+        client.attempt_pair_verify(),
+    )
+    .await?;
+    step("RemotePairing lockdown verify", async {
+        require_local_rejection(client.validate_pairing(&mut record).await)
+    })
+    .await?;
     step(
         "RemotePairing pair",
-        client.connect(&mut record, || async { "000000".to_string() }),
+        client.pair(&mut record, || async { "000000".to_string() }),
     )
     .await?;
     Ok(record)
@@ -213,6 +228,14 @@ mod tests {
 
     #[test]
     fn only_a_pair_verify_rejection_counts_as_a_stale_record() {
+        assert!(require_local_rejection(Ok(())).is_err());
+        assert!(require_local_rejection(Err(RemotePairingError::PairVerifyFailed.into())).is_ok());
+        assert!(
+            require_local_rejection(Err(IdeviceError::Socket(
+                std::io::ErrorKind::TimedOut.into()
+            )))
+            .is_err()
+        );
         let stale = verify_error(RemotePairingError::PairVerifyFailed.into()).context("open");
         assert!(rejected(&stale));
         for error in [
