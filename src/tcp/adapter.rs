@@ -537,12 +537,16 @@ impl Adapter {
                     Arc::from(v)
                 };
 
-                let chunk_len = chunk.len();
+                // Take the bytes out of the buffer before the first await. `psh` records
+                // the segment as unacked before it awaits, so a flush cancelled while the
+                // transport is busy leaves the segment owned by the retransmit queue and
+                // the outbox alone; draining afterwards would send the same bytes again
+                // under a new sequence number.
+                if let Some(state) = self.states.get_mut(&hp) {
+                    state.write_buffer.drain(..chunk.len());
+                }
                 if self.psh(chunk, hp).await.is_err() {
                     break;
-                }
-                if let Some(state) = self.states.get_mut(&hp) {
-                    state.write_buffer.drain(..chunk_len);
                 }
             }
         }
@@ -1776,5 +1780,105 @@ mod tests {
             second_read.is_empty(),
             "duplicate payload must not be re-buffered"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Interrupted flush
+    // ------------------------------------------------------------------
+
+    /// Transport whose writes stay pending (and are never woken) while `block` is set.
+    struct BlockableTransport(DuplexStream, Arc<std::sync::atomic::AtomicBool>);
+
+    impl std::fmt::Debug for BlockableTransport {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "BlockableTransport")
+        }
+    }
+
+    impl AsyncRead for BlockableTransport {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for BlockableTransport {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// Queue `payload`, start a flush against a stuck transport, drop it, then flush again
+    /// on a working transport. Returns the data segments the peer received.
+    async fn flush_interrupted_once(payload: &[u8], mss: usize) -> Vec<TcpPacket> {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        tokio::time::pause();
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 20);
+        let (mut rx, mut tx) = tokio::io::split(test_end);
+        let block = Arc::new(AtomicBool::new(false));
+        let mut adapter = Adapter::new(
+            Box::new(BlockableTransport(adapter_end, block.clone())),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(mss);
+        let hp = handshake(&mut adapter, &mut rx, &mut tx).await;
+
+        adapter.queue_send(payload, hp).unwrap();
+        block.store(true, SeqCst);
+        let stuck =
+            tokio::time::timeout(Duration::from_millis(50), adapter.write_buffer_flush()).await;
+        assert!(stuck.is_err(), "the first flush must be stuck on the transport");
+        block.store(false, SeqCst);
+        adapter.write_buffer_flush().await.unwrap();
+
+        let mut data = Vec::new();
+        while let Ok(p) =
+            tokio::time::timeout(Duration::from_millis(1), read_pkt(&mut rx)).await
+        {
+            if !p.payload.is_empty() {
+                data.push(p);
+            }
+        }
+        data
+    }
+
+    #[tokio::test]
+    async fn interrupted_flush_sends_buffered_bytes_once() {
+        let data = flush_interrupted_once(b"TOUCH", 1400).await;
+        let sent: Vec<&[u8]> = data.iter().map(|p| p.payload.as_slice()).collect();
+        assert_eq!(sent, vec![b"TOUCH".as_slice()], "payload must reach the peer exactly once");
+    }
+
+    #[tokio::test]
+    async fn interrupted_flush_keeps_order_across_segments() {
+        let payload: Vec<u8> = (0..35u8).collect();
+        let data = flush_interrupted_once(&payload, 10).await;
+        let joined: Vec<u8> = data.iter().flat_map(|p| p.payload.clone()).collect();
+        assert_eq!(joined, payload);
+        let mut next = data[0].sequence_number;
+        for p in &data {
+            assert_eq!(p.sequence_number, next, "segments must be contiguous");
+            next = next.wrapping_add(p.payload.len() as u32);
+        }
     }
 }
