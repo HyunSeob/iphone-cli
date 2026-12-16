@@ -206,6 +206,8 @@ Scripts, MCP and batch also take an object: `{label, label_contains, label_regex
 
 A pending read returns `ok: true` and CLI exit code 3 so that shell chains stop before using a missing screen. `batch`, `script` and `run` follow the same table (1 when nothing went out). The one `ok: false` with `outcome: "done"` is `scroll --until` that did not find its target: the scrolls did go out, so it is not `not_sent`; the result has `error.code: "not_found"`, `found: false`, exit code 1. Trying again is safe, but the screen has moved by those scrolls.
 
+A caller that ends `iph` itself, with a time limit of its own, gets no result at all. Treat that as `unknown`: the command may still be running. Do not resend the input; run `iph read`, which waits for whatever is still running.
+
 The phone does not acknowledge touch reports. So results separate `sent` from `verified` (the screen was read again afterwards), and taps, typing and scrolls report `screen_changed`. When another app came to the front, `app_changed: true` is added.
 
 For `type`, `ok: true` / `outcome: "done"` means the command completed, and `sent: true` means the input keys were sent. **`verified: true` keeps its meaning of reading the field's value afterwards; it does not prove the intended text was entered.** Apps can format, mask, correct or clear pasted text, so no exact match with the requested text is required.
