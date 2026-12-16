@@ -137,7 +137,11 @@ const PRELUDE: &str = r#"
   g.swipe = (how, o) => call("swipe", typeof how === "string" ? { ...opts(o), direction: how } : { ...opts(o), ...opts(how) });
   g.pinch = (how, o) => call("pinch", typeof how === "string" ? { ...opts(o), direction: how } : { ...opts(o), ...opts(how) });
   g.scroll = (direction, o) => call("scroll", { ...opts(o), direction });
-  g.type = (value, o) => call("type", { ...opts(o), text: String(value) });
+  g.type = (value, o) => {
+    // `String(undefined)` would type the word "undefined" into the phone.
+    if (value === undefined || value === null) throw new TypeError("type() needs text, got " + value);
+    return call("type", { ...opts(o), text: String(value) });
+  };
   g.key = (name, o) => call("key", { ...opts(o), key: name });
   g.button = (name, o) => call("button", { ...opts(o), button: name });
   g.launch = (app, o) => call("launch", { ...opts(o), app });
@@ -1129,6 +1133,23 @@ mod tests {
         // A callback that would never run is flagged.
         let (res, _) = go(&mut Fake::default(), "Promise.resolve(1).then(() => tap('a')); return 5;", json!({}), limits());
         assert_eq!(res.unwrap_err().code, "script_error");
+    }
+
+    #[test]
+    fn type_rejects_null_and_undefined() {
+        for code in ["type(undefined)", "type(null)", "type()"] {
+            let mut fake = Fake::default();
+            let (res, _) = go(&mut fake, code, json!({}), limits());
+            let f = res.unwrap_err();
+            assert_eq!(f.code, "script_error", "{code}");
+            assert!(f.message.contains("type"), "{code}: {}", f.message);
+            assert!(fake.asked.is_empty(), "{code}: nothing reaches the phone");
+        }
+        let mut fake = Fake::default();
+        let (res, _) = go(&mut fake, "type(0); type(''); type('가')", json!({}), limits());
+        res.unwrap();
+        let texts: Vec<_> = fake.asked.iter().map(|(_, a)| a["text"].clone()).collect();
+        assert_eq!(texts, [json!("0"), json!(""), json!("가")]);
     }
 
     #[test]
