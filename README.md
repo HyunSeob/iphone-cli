@@ -149,7 +149,7 @@ Every command prints JSON; add `--human` for people. The device is chosen by `--
 | `iph setup` / `iph doctor` | Preparation and checks |
 | `iph read [--app] [--all] [--full] [--raw] [--max-age ms] [--request-id ID] [--reask]` | Elements on screen. `--all` includes off-screen ones, `--full` adds identifiers (about 0.5 s more), `--raw` attaches every numbered attribute, `--app` keeps the app in front and what hangs under it, web view content from its web process included. When the app in front shows nothing but itself, it reads again for up to 3 s, then adds a `no_elements` warning |
 | `iph find <selector>` | Elements matching a selector |
-| `iph tap <selector \| x,y> [--long ms] [--double]` | Tap the middle of an element, or a point |
+| `iph tap <selector \| x,y> [--long ms] [--double] [--no-wait]` | Tap the middle of an element, or a point. It waits for the screen to change and hold still and returns that screen (`elements`, as `iph read` gives them), so no read has to follow. `--no-wait` reads once right after the tap and returns no elements |
 | `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | Swipe. `--drag` slows to a stop before lifting, so nothing coasts |
 | `iph pinch [in\|out] [--scale F] [--rotate DEG] [--at selector \| x,y] [--duration ms]` | Two fingers. `out` spreads them (zoom in, scale 2), `in` pinches them (zoom out, scale 0.5); `--scale` takes 0.25 to 4, `--rotate` degrees (clockwise is positive). They meet in the middle of the screen or at `--at`. `screen_changed: false` is a fair answer on a screen that does not zoom |
 | `iph scroll <up\|down> [--until selector] [--max N]` | One step, or until an element shows |
@@ -193,7 +193,7 @@ Scripts, MCP and batch also take an object: `{label, label_contains, label_regex
 ### Results
 
 ```json
-{"ok": true, "outcome": "done", "elapsed_ms": 1752, "sent": true, "verified": true, "screen_changed": true, "element": {…}}
+{"ok": true, "outcome": "done", "elapsed_ms": 1752, "sent": true, "verified": true, "screen_changed": true, "element": {…}, "count": 23, "elements": […]}
 {"ok": false, "outcome": "not_sent", "error": {"code": "not_found", "message": "…", "hint": "…"}, "elapsed_ms": 1210, "screen_summary": {…}}
 ```
 

@@ -152,7 +152,7 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 | `iph setup` / `iph doctor` | 준비 · 점검 |
 | `iph read [--app] [--all] [--full] [--raw] [--max-age ms] [--request-id ID] [--reask]` | 화면 요소 목록. `--all` 화면 밖 포함, `--full` 식별자 포함(약 0.5초 더), `--raw` 번호 붙은 속성 전부, `--app` 앞에 뜬 앱과 그 아래 요소만(별도 웹 프로세스가 그리는 웹뷰 내용 포함). 앞에 뜬 앱이 앱 요소 하나만 보여 주면 최대 3초 동안 다시 읽고, 그래도 비면 `no_elements` 경고를 붙입니다 |
 | `iph find <셀렉터>` | 셀렉터에 맞는 요소 |
-| `iph tap <셀렉터 \| x,y> [--long ms] [--double]` | 요소 가운데(또는 좌표) 탭 |
+| `iph tap <셀렉터 \| x,y> [--long ms] [--double] [--no-wait]` | 요소 가운데(또는 좌표) 탭. 화면이 바뀌고 멈출 때까지 기다린 뒤 그 화면(`elements`, `iph read`와 같은 형식)을 결과에 담아 주므로 다시 읽지 않아도 됩니다. `--no-wait`는 탭 직후 한 번만 읽고 `elements`를 주지 않습니다 |
 | `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | 밀기. `--drag`는 멈춘 뒤 손을 떼서 관성 없이 옮깁니다 |
 | `iph pinch [in\|out] [--scale F] [--rotate 각도] [--at 셀렉터 \| x,y] [--duration ms]` | 두 손가락 제스처. `out`은 벌려서(배율 2, 확대) `in`은 오므려서(배율 0.5, 축소) 움직이고, `--scale`은 0.25~4, `--rotate`는 도(°) 단위로 시계 방향이 양수입니다. 손가락은 화면 가운데나 `--at`에서 만납니다. 확대되지 않는 화면에서는 `screen_changed: false`가 정상입니다 |
 | `iph scroll <up\|down> [--until 셀렉터] [--max N]` | 한 칸 스크롤, 또는 요소가 보일 때까지 |
@@ -196,7 +196,7 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 ### 결과
 
 ```json
-{"ok": true, "outcome": "done", "elapsed_ms": 1752, "sent": true, "verified": true, "screen_changed": true, "element": {…}}
+{"ok": true, "outcome": "done", "elapsed_ms": 1752, "sent": true, "verified": true, "screen_changed": true, "element": {…}, "count": 23, "elements": […]}
 {"ok": false, "outcome": "not_sent", "error": {"code": "not_found", "message": "…", "hint": "…"}, "elapsed_ms": 1210, "screen_summary": {…}}
 ```
 
