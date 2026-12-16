@@ -349,6 +349,7 @@ iph scripts                            # 저장된 스크립트 목록
 | `syslog(action, {app, process, pid, level, after, grep, max})` | `iph syslog`입니다. 로그는 메모리에 남고 `syslog("read", {after})`로 읽습니다. 스크립트는 파일을 쓰지 못합니다. `inputs_sent`에 세지 않습니다 |
 
 - 함수가 돌려주는 것은 같은 이름의 CLI 명령이 내는 JSON 객체 그대로입니다 (`tap("일반").screen_changed`, `read().elements`). 셀렉터는 문자열과 객체 둘 다 됩니다.
+- **스크립트는 동기로 실행됩니다.** `await` 뒤의 코드와 프로미스 콜백은 실행되지 않습니다. 그런 작업을 남기거나 프로미스를 반환한 스크립트는 `ok`가 아니라 `script_error`로 끝납니다. 함수는 폰의 응답을 기다린 뒤 돌아오므로 그대로 호출하면 됩니다.
 - **실패는 예외입니다.** 실패한 호출은 `Error`를 던지고, `e.code`, `e.outcome`, `e.hint`, `e.result`(결과 객체 전체)가 붙어 있습니다. 잡지 않으면 스크립트가 거기서 멈추고 결과에 `failed_call: {cmd, line, outcome}`, `reason: {code, message}`, `screen_summary`가 담깁니다. 추측해서 진행하지 않습니다. 없어도 되는 것을 눌러 볼 때만 `try { … } catch (e) { … }`로 잡으세요.
 - **멈춘 스크립트의 `outcome`:** 멈추기 전에 입력을 하나라도 보냈으면 `unknown`(처음부터 다시 돌리면 그 입력을 또 보내게 됩니다), 아무것도 보내지 않았으면 `not_sent`입니다. `inputs_sent`에 입력을 보낸 호출 수가 있습니다.
 - **`unknown` 뒤에는 이어 가지 못합니다.** 입력이 나갔는지 모르는 호출(`outcome: "unknown"`)이 나오면 스크립트를 그 자리에서 끝냅니다. `try`로 잡아도 다음 호출은 폰에 가지 않습니다.

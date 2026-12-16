@@ -151,7 +151,10 @@ const PRELUDE: &str = r#"
   g.log = (...xs) => { __emit("log", "", xs.map(text).join(" ")); };
   g.output = (key, value) => { __emit("output", String(key), JSON.stringify(value === undefined ? null : value)); };
   g.console = { log: g.log, info: g.log, warn: g.log, error: g.log };
-  g.__done = (value) => JSON.stringify({ ok: true, value });
+  g.__done = (value, asyncMessage) => {
+    if (value && typeof value.then === "function") throw new Error(asyncMessage);
+    return JSON.stringify({ ok: true, value });
+  };
   g.__threw = (e) => {
     const error = {
       name: e && e.name,
@@ -166,6 +169,12 @@ const PRELUDE: &str = r#"
   };
 })();
 "#;
+
+/// Why a script that leaves async work behind fails. Promise jobs are never
+/// run (that would be a feature, not a fix), so whatever follows an `await`
+/// would silently not happen while the run reported `ok`.
+const ASYNC_MESSAGE: &str = "scripts run synchronously: code after an `await` and promise callbacks never run. \
+     Every call already waits for the phone, so call the functions directly and do not return a promise";
 
 /// The name the script's code goes by in stack traces.
 const SCRIPT_FILE: &str = "script";
@@ -259,7 +268,7 @@ fn js_main(
         Ok(c) => c,
         Err(e) => return End::Engine(format!("cannot start the engine: {e}")),
     };
-    context.with(|ctx| {
+    let end = context.with(|ctx| {
         let ran = (|| -> rquickjs::Result<String> {
             let globals = ctx.globals();
             let (stop, door) = (shared.clone(), calls.clone());
@@ -316,7 +325,8 @@ fn js_main(
             // top level, and its first line is line 2 of what is evaluated.
             let run: Function = ctx.eval_with_options(
                 format!(
-                    "(function(args){{try{{return __done((function(args){{\"use strict\";\n{code}\n}})(args))}}catch(e){{return __threw(e)}}}})"
+                    "(function(args){{try{{return __done((function(args){{\"use strict\";\n{code}\n}})(args),{message})}}catch(e){{return __threw(e)}}}})",
+                    message = json!(ASYNC_MESSAGE)
                 ),
                 named(SCRIPT_FILE),
             )?;
@@ -341,7 +351,21 @@ fn js_main(
                 other => json!({ "name": "Error", "message": other.to_string() }),
             }),
         }
-    })
+    });
+    // A script that awaited a settled value, or hooked a callback on a settled
+    // promise, left jobs queued even if it returned nothing thenable. They
+    // are never run, so this is reported as a throw (the end `finish` already
+    // turns into `not_sent` or `unknown` by whether input went out). Merely
+    // creating a promise queues nothing and is let through: nothing was
+    // dropped. Waiting on a promise that never settles queues nothing either
+    // and is not seen here. The check follows `with` because the engine lock
+    // is held inside it.
+    match end {
+        End::Returned(_) if runtime.is_job_pending() => {
+            End::Threw(json!({ "name": "Error", "message": ASYNC_MESSAGE }))
+        }
+        end => end,
+    }
 }
 
 /// Run `code` against `host`.
@@ -1057,6 +1081,54 @@ mod tests {
         let f = res.unwrap_err();
         assert_eq!((f.code.as_str(), f.outcome, kept.calls), ("script_error", Outcome::NotSent, 0));
         assert_eq!(f.extra["line"], 1);
+    }
+
+    #[test]
+    fn async_script_is_an_error_not_ok() {
+        for code in [
+            r#"(async () => { await tap("a"); tap("b"); })()"#,
+            r#"return (async () => { await tap("a"); tap("b"); })();"#,
+            // These two leave no job queued: only the returned promise gives
+            // them away.
+            "return (async () => 1)();",
+            "return Promise.resolve(1);",
+        ] {
+            let (res, kept) = go(&mut Fake::default(), code, json!({}), limits());
+            assert!(!matches!(kept.end, End::Returned(_)), "{code}: {:?}", kept.end);
+            let f = res.unwrap_err();
+            assert_eq!(f.code, "script_error", "{code}");
+            assert!(f.message.contains("await"), "{code}: {}", f.message);
+        }
+    }
+
+    #[test]
+    fn async_script_after_an_input_is_not_reported_unsent() {
+        let mut fake = Fake::default();
+        let (res, _) = go(&mut fake, r#"tap("a"); (async () => { await 1; tap("b"); })();"#, json!({}), limits());
+        let f = res.unwrap_err();
+        let taps = fake.asked.iter().filter(|(cmd, _)| cmd == "tap").count();
+        assert_eq!(taps, 1, "the code after the await never runs");
+        // The same as a throw after a tap.
+        let mut control = Fake::default();
+        let (res, _) = go(&mut control, r#"tap("a"); throw new Error("x");"#, json!({}), limits());
+        let c = res.unwrap_err();
+        assert_eq!((f.outcome, f.extra["inputs_sent"].clone()), (c.outcome, c.extra["inputs_sent"].clone()));
+        assert_eq!(f.outcome, Outcome::Unknown);
+        assert_eq!(f.extra["inputs_sent"], 1);
+        // With nothing sent it is still not_sent.
+        let (res, _) = go(&mut Fake::default(), "(async () => { await 1; tap('b'); })();", json!({}), limits());
+        assert_eq!(res.unwrap_err().outcome, Outcome::NotSent);
+    }
+
+    #[test]
+    fn promises_that_leave_no_work_behind_are_not_flagged() {
+        // Creating a promise is harmless: nothing is queued that would be dropped.
+        let code = "async function f() { return 2 } const p = Promise.resolve(1); f(); return 5;";
+        let (res, _) = go(&mut Fake::default(), code, json!({}), limits());
+        assert_eq!(res.unwrap()["outputs"], json!({"result": 5}));
+        // A callback that would never run is flagged.
+        let (res, _) = go(&mut Fake::default(), "Promise.resolve(1).then(() => tap('a')); return 5;", json!({}), limits());
+        assert_eq!(res.unwrap_err().code, "script_error");
     }
 
     #[test]
