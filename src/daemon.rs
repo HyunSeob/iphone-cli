@@ -12,8 +12,8 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::Mutex,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::{Mutex, MutexGuard},
 };
 
 use crate::{
@@ -136,10 +136,27 @@ struct Shared {
     udid: String,
 }
 
+/// Wait for `lock` on behalf of a client, or `None` when the client goes away
+/// first. A client writes one line and then only reads, so the end of what it
+/// sends means it stopped waiting: killed, or cut off by a caller with a time
+/// limit of its own.
+pub async fn turn<'a, T>(client: &mut (impl AsyncRead + Unpin), lock: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+    let left = async {
+        let mut byte = [0u8; 1];
+        while matches!(client.read(&mut byte).await, Ok(n) if n > 0) {}
+    };
+    tokio::select! {
+        biased;
+        () = left => None,
+        guard = lock.lock() => Some(guard),
+    }
+}
+
 async fn handle(stream: ipc::Stream, shared: Arc<Shared>) -> Result<()> {
     let (read, mut write) = tokio::io::split(stream);
+    let mut read = BufReader::new(read);
     let mut line = String::new();
-    BufReader::new(read).read_line(&mut line).await?;
+    read.read_line(&mut line).await?;
     if line.trim().is_empty() {
         return Ok(());
     }
@@ -174,7 +191,15 @@ async fn handle(stream: ipc::Stream, shared: Arc<Shared>) -> Result<()> {
         ),
         cmd => {
             events::record("daemon.command", "started", 0, json!({ "udid": shared.udid, "command": cmd }));
-            let mut session = shared.session.lock().await;
+            let Some(mut session) = turn(&mut read, &shared.session).await else {
+                // Nobody is left to read the answer, and whoever asked has
+                // most likely asked again. Sent now, the input would land on
+                // whatever screen is up by then.
+                log(&format!("{cmd}: the client left before its turn; not run"));
+                events::record("daemon.command", "abandoned", started.elapsed().as_millis(),
+                    json!({ "udid": shared.udid, "command": cmd, "error": null }));
+                return Ok(());
+            };
             let work = Box::pin(dispatch(&mut session, cmd, &req.args));
             let result = match tokio::time::timeout(budget(cmd), work).await {
                 Ok(r) => r,
@@ -286,4 +311,48 @@ pub async fn run(udid: String) -> Result<()> {
             }
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A_WHILE: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_leaves_while_another_command_runs_loses_its_turn() {
+        let session = Mutex::new(());
+        let running = session.lock().await;
+        let (client, mut daemon_end) = tokio::io::duplex(64);
+        let waiting = turn(&mut daemon_end, &session);
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(A_WHILE, &mut waiting).await.is_err(), "it waits while the client does");
+
+        drop(client);
+        let turn = tokio::time::timeout(A_WHILE, &mut waiting).await;
+        assert!(matches!(turn, Ok(None)), "it stops waiting when the client leaves");
+        drop(running);
+        assert!(session.try_lock().is_ok(), "nothing is left queued for the session");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_waits_gets_its_turn() {
+        let session = Mutex::new(());
+        let running = session.lock().await;
+        let (_client, mut daemon_end) = tokio::io::duplex(64);
+        let waiting = turn(&mut daemon_end, &session);
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(A_WHILE, &mut waiting).await.is_err());
+
+        drop(running);
+        assert!(waiting.await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_already_left_is_not_served_by_a_free_session() {
+        let session = Mutex::new(());
+        let (client, mut daemon_end) = tokio::io::duplex(64);
+        drop(client);
+        assert!(turn(&mut daemon_end, &session).await.is_none());
+    }
 }

@@ -456,7 +456,7 @@ No. Touch and text input rely on `com.apple.coredevice.displayservice`, introduc
 
 ## How it is put together
 
-One `iph` call is one request over a Unix socket (`~/Library/Application Support/iph/<udid>.sock`) to a resident process (`iph daemon`, started by the first call). It keeps the tunnel, the accessibility subscription and the touch-input session open per phone and handles requests one at a time. It exits after 30 minutes without requests.
+One `iph` call is one request over a Unix socket (`~/Library/Application Support/iph/<udid>.sock`) to a resident process (`iph daemon`, started by the first call). It keeps the tunnel, the accessibility subscription and the touch-input session open per phone and handles requests one at a time. A request whose caller goes away while it waits for its turn (killed, or cut off by a time limit of its own) is not run; one that is already running finishes. It exits after 30 minutes without requests.
 
 ```
 iph (CLI) ─┐
