@@ -178,7 +178,10 @@ async fn handle(stream: ipc::Stream, shared: Arc<Shared>) -> Result<()> {
             let mut session = shared.session.lock().await;
             session.end_capture_before_exit("the daemon was stopped (iph stop, or replaced by a newer build)").await;
             let reply = json!({ "ok": true });
-            write.write_all(format!("{reply}\n").as_bytes()).await?;
+            // Whoever asked may have stopped waiting for the command in
+            // flight. Stop all the same: returning here would leave the
+            // capture ended and the daemon running.
+            write.write_all(format!("{reply}\n").as_bytes()).await.ok();
             write.shutdown().await.ok();
             session.shutdown().await;
             ipc::cleanup(&shared.udid);
