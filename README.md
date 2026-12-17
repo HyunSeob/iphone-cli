@@ -346,6 +346,7 @@ iph scripts                            # list saved scripts
 | `syslog(action, {app, process, pid, level, after, grep, max})` | `iph syslog`: the log stays in memory and `syslog("read", {after})` returns it, a script cannot write a file. Not counted in `inputs_sent` |
 
 - A function returns the JSON object the CLI command of the same name prints (`tap("일반").screen_changed`, `read().elements`). Selectors can be strings or objects.
+- **Scripts are synchronous.** Code after an `await` and promise callbacks never run, so a script that leaves such work queued, or returns a promise, ends with a `script_error` instead of `ok`. Call the functions directly; each already waits for the phone.
 - **A failure is an exception.** A call that fails throws an `Error` carrying `e.code`, `e.outcome`, `e.hint` and `e.result` (the whole result object). Uncaught, it ends the script, and the result has `failed_call: {cmd, line, outcome}`, `reason: {code, message}` and `screen_summary`. Nothing is guessed. Use `try { … } catch (e) { … }` only around something that may legitimately be missing.
 - **The `outcome` of a script that stopped:** `unknown` if any input had gone out before it stopped (running it again would send that input again), and `not_sent` if none had. `inputs_sent` counts the calls that sent input.
 - **Nothing follows `unknown`.** After a call whose input may or may not have reached the phone (`outcome: "unknown"`) the script is ended there. Catching the error does not help: no further call reaches the phone.
