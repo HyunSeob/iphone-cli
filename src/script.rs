@@ -219,7 +219,7 @@ pub enum End {
     /// The script threw, or a call it did not catch failed:
     /// `{name, message, stack, cmd?, result?}`.
     Threw(Value),
-    /// Stopped from outside: "timeout", or "unknown_outcome" after a call
+    /// Stopped from outside: "timeout", "client_disconnected", or "unknown_outcome" after a call
     /// that must not be followed by another.
     Stopped(&'static str),
     /// The engine could not run the script at all.
@@ -402,11 +402,16 @@ pub async fn run<H: ScriptHost>(host: &mut H, code: &str, args: &Map<String, Val
     let mut stopped: Option<&'static str> = None;
     loop {
         let next = tokio::select! {
-            call = calls_in.recv() => call,
+            biased;
+            () = crate::ipc::disconnected() => {
+                stopped = Some("client_disconnected");
+                None
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 stopped = Some("timeout");
                 None
             }
+            call = calls_in.recv() => call,
         };
         // No more calls: the script's thread is done, or time is up.
         let Some(call) = next else { break };
@@ -420,7 +425,9 @@ pub async fn run<H: ScriptHost>(host: &mut H, code: &str, args: &Map<String, Val
                 STOPPED.to_string()
             }
         };
-        if stopped.is_none() && host.must_stop() {
+        if stopped.is_none() && crate::ipc::check_client().is_err() {
+            stopped = Some("client_disconnected");
+        } else if stopped.is_none() && host.must_stop() {
             stopped = Some("unknown_outcome");
         }
         if stopped.is_some() {
@@ -611,6 +618,7 @@ pub fn finish(ended: Ended, state: &RunState) -> Res {
                 .with("line", json!(line)),
             }
         }
+        End::Stopped("client_disconnected") => crate::ipc::client_error(),
         End::Stopped("unknown_outcome") => match &state.unknown {
             Some((cmd, result)) => failed_call(result, cmd, None),
             None => Fail::unknown("script_stopped", "the script was stopped"),

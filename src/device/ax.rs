@@ -576,6 +576,73 @@ mod tests {
         }
     }
 
+    fn phone_screen() -> Dump {
+        let mut tree = dump(DumpKind::Initial, false);
+        let app = tree.elements.get_mut(&tree.applications[0]).unwrap();
+        app.attrs.insert(crate::ax::attrs::FRAME, Ka::Obj {
+            class: "NSValue".into(),
+            fields: vec![("NS.rectval".into(), Ka::Str("{{0, 0}, {430, 932}}".into()))],
+        });
+        tree
+    }
+
+    #[test]
+    fn disconnect_during_scroll_observation_skips_the_retry_and_allows_the_next_scroll() {
+        // Like the CLI, give the nested command futures room in debug builds.
+        std::thread::Builder::new().stack_size(64 << 20).spawn(scroll_disconnect).unwrap().join().unwrap();
+    }
+
+    #[tokio::main(flavor = "current_thread", start_paused = true)]
+    async fn scroll_disconnect() {
+        use crate::{actions::ScrollArgs, ipc};
+        let (mut ax, mut rx) = subscription();
+        let (notify, changed) = watch::channel(0);
+        ax.changed = changed;
+        let state = ax.state.clone();
+        assert!(accept(&state, phone_screen(), Instant::now()));
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        session.simulated_gestures = Some(Vec::new());
+        let (client, socket) = tokio::io::duplex(64);
+        let scroll = ScrollArgs {
+            direction: "down".into(),
+            until: Some(serde_json::json!("missing")),
+            max: Some(8),
+        };
+        let leave = async {
+            // The first drag has gone out. No answer would normally prompt
+            // another drag to distinguish a lost gesture from the list end.
+            assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+            drop(client);
+        };
+        let start = tokio::time::Instant::now();
+        let ((result, left), ()) = tokio::join!(ipc::with_client(socket, Box::pin(session.cmd_scroll(scroll))), leave);
+        assert!(left);
+        assert_eq!(result.unwrap_err().code, "client_disconnected");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(session.simulated_gestures.as_ref().unwrap().len(), 1);
+        assert!(session.ax.as_ref().unwrap().pending().is_some());
+        session.expire_cached_screen();
+
+        // Answer the pending read and the next gesture's observation.
+        let answer = || {
+            let at = state.lock().unwrap().asked_at.unwrap();
+            assert!(accept(&state, phone_screen(), at + ANSWER_AT_LEAST));
+            notify.send(1).unwrap();
+        };
+        answer();
+        let (_client, socket) = tokio::io::duplex(64);
+        let next = ScrollArgs { direction: "up".into(), ..Default::default() };
+        let phone = async {
+            assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+            answer();
+        };
+        let ((result, left), ()) = tokio::join!(ipc::with_client(socket, Box::pin(session.cmd_scroll(next))), phone);
+        assert!(!left);
+        assert_eq!(result.unwrap()["scrolls"], 1);
+        assert_eq!(session.simulated_gestures.as_ref().unwrap().len(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn long_poll_wakes_on_arrival_and_preserves_one_subscription_across_calls() {
         for (seconds, calls) in [(3, 1), (9, 1), (24, 2), (31, 3), (120, 9)] {
@@ -589,12 +656,7 @@ mod tests {
             let delay = Duration::from_secs(seconds);
             let phone = async {
                 tokio::time::sleep(delay).await;
-                let mut tree = dump(DumpKind::Initial, false);
-                let app = tree.elements.get_mut(&tree.applications[0]).unwrap();
-                app.attrs.insert(crate::ax::attrs::FRAME, Ka::Obj {
-                    class: "NSValue".into(),
-                    fields: vec![("NS.rectval".into(), Ka::Str("{{0, 0}, {430, 932}}".into()))],
-                });
+                let tree = phone_screen();
                 // AX timestamps use std::time, independent of the paused Tokio clock.
                 let at = state.lock().unwrap().asked_at.unwrap();
                 assert!(accept(&state, tree, at + delay));

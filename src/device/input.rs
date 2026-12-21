@@ -67,6 +67,12 @@ const FIRST_PACKET: Duration = Duration::from_secs(3);
 /// Time between registering the temporary keyboard and its first key.
 const KEYBOARD_ATTACH: Duration = Duration::from_millis(700);
 
+/// Check after setup and delays, just before a new press. Once down, finish
+/// the gesture or key combination through release even if the caller leaves.
+pub(super) fn before_press() -> Result<()> {
+    crate::ipc::check_client().map_err(anyhow::Error::msg)
+}
+
 /// `WARMUP`, or `IPH_INPUT_WARMUP_MS` when set (for tuning).
 fn warmup() -> Duration {
     std::env::var("IPH_INPUT_WARMUP_MS")
@@ -599,6 +605,7 @@ impl InputSession {
         let (x, y) = target.place(on, at);
         self.gap().await;
         crate::device::ax::trace(|| format!("tap down {x},{y}"));
+        before_press()?;
         self.contact(&target, x, y).await?;
         tokio::time::sleep(hold).await;
         self.release(&target, x, y).await
@@ -609,6 +616,7 @@ impl InputSession {
         let (x, y) = target.place(on, at);
         self.gap().await;
         for i in 0..2 {
+            before_press()?;
             self.contact(&target, x, y).await?;
             tokio::time::sleep(Duration::from_millis(50)).await;
             self.release(&target, x, y).await?;
@@ -641,6 +649,7 @@ impl InputSession {
         crate::device::ax::trace(|| format!("drag start {from:?} -> {to:?}"));
         let mut sent_any = false;
         let mut last = from;
+        before_press()?;
         let res: Result<()> = async {
             for i in 0..=steps {
                 let t = i as f64 / steps as f64;
@@ -736,6 +745,7 @@ impl InputSession {
         let Some(indigo) = self.indigo.as_mut() else {
             unreachable!()
         };
+        before_press()?;
         indigo
             .send_button(usage_page, usage, ButtonState::Down)
             .await
@@ -770,6 +780,7 @@ impl InputSession {
             unreachable!()
         };
         crate::device::ax::trace(|| "keyboard: registering".into());
+        before_press()?;
         let board = keyboard
             .create_main_keyboard()
             .await
@@ -801,6 +812,7 @@ impl InputSession {
         };
         for (key, modifiers) in combos {
             crate::device::ax::trace(|| format!("keyboard: combo {key:#x}"));
+            before_press()?;
             for m in modifiers {
                 keyboard
                     .main_keyboard_key_down(board, usage(*m)?)

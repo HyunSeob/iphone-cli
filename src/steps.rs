@@ -1234,7 +1234,7 @@ impl Session {
             }
             "sleep" => {
                 let ms = body.as_u64().ok_or_else(|| Fail::invalid("sleep needs milliseconds"))?;
-                tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
+                crate::ipc::wait(tokio::time::sleep(Duration::from_millis(ms.min(60_000)))).await?;
                 no_value(Map::new())
             }
             other => Err(Fail::invalid(format!("unknown step kind `{other}`"))),
@@ -1252,6 +1252,7 @@ impl Session {
         let mut inputs_sent = 0u32;
         let today = today_days();
         for (i, raw) in steps.iter().enumerate() {
+            crate::ipc::check_client()?;
             let index = i + 1;
             let started = Instant::now();
             let step = substitute(raw, args, today);

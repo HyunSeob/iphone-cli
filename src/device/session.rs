@@ -105,6 +105,8 @@ pub struct Session {
     pub ax: Option<AxSub>,
     pub(crate) pending_read: Option<(String, crate::actions::ReadArgs)>,
     pub input: Option<InputSession>,
+    #[cfg(test)]
+    pub(crate) simulated_gestures: Option<Vec<Gesture>>,
     pub(crate) input_used: Instant,
     /// When the last input session ended, to keep the next one apart from it.
     input_closed_at: Option<Instant>,
@@ -244,6 +246,8 @@ impl Session {
             ax: None,
             pending_read: None,
             input: None,
+            #[cfg(test)]
+            simulated_gestures: None,
             recorder: crate::record::Recorder::Idle,
             reap_after: None,
             input_used: Instant::now(),
@@ -320,7 +324,6 @@ impl Session {
         Ok(Ok(Some(display)))
     }
 
-    /// Mark every reading taken so far as out of date.
     /// Age of the latest reading, unless it predates `invalidate_readings`.
     pub(crate) fn reading_age(&self) -> Option<Duration> {
         let arrived = self.ax.as_ref()?.latest_arrival()?;
@@ -340,6 +343,12 @@ impl Session {
 
     pub fn invalidate_readings(&mut self) {
         self.retire_pending_ax();
+        self.expire_cached_screen();
+    }
+
+    /// An abandoned command may have skipped its post-input observation.
+    /// Don't reuse an old screen. A read already in flight can still be joined.
+    pub(crate) fn expire_cached_screen(&mut self) {
         self.stale_before = Some(Instant::now());
     }
 
@@ -550,6 +559,7 @@ impl Session {
         // how the phone is answering now.
         let mut base: Option<(Instant, u64, u64)> = None;
         loop {
+            crate::ipc::check_client()?;
             if let Some(id) = resume {
                 self.refresh_connection();
                 if !self.ax.as_ref().is_some_and(|a| a.matches_request(id)) {
@@ -584,7 +594,7 @@ impl Session {
                     let mut got = None;
                     while let Ok(at) = ax.request_or_join(resume.take()) {
                         let left = READ_TIMEOUT.saturating_sub(waiting.elapsed());
-                        if let Some(x) = ax.wait_arrived(at + ANSWER_AT_LEAST, left).await {
+                        if let Some(x) = crate::ipc::wait(ax.wait_arrived(at + ANSWER_AT_LEAST, left)).await? {
                             crate::device::ax::trace(|| {
                                 let ms = ax.latest_arrival()
                                     .map(|t| t.saturating_duration_since(at).as_millis())
@@ -776,7 +786,7 @@ impl Session {
             if let Some(merged) = ax.full(seq) {
                 return Ok((seq, merged));
             }
-            match ax.wait_full(seq, SECOND_PASS_WAIT).await {
+            match crate::ipc::wait(ax.wait_full(seq, SECOND_PASS_WAIT)).await? {
                 Some(merged) => return Ok((seq, merged)),
                 None if retrieving => return Ok((seq, dump)),
                 None => {
@@ -853,6 +863,7 @@ impl Session {
     /// Open the input session if needed. Fails with `not_sent`: nothing has
     /// been written to the phone when this returns an error.
     pub async fn ensure_input(&mut self) -> Res<&mut InputSession> {
+        crate::ipc::check_client()?;
         // A media stream that stopped delivering packets no longer holds the
         // phone's HID gate open.
         self.refresh_connection();
@@ -927,7 +938,13 @@ impl Session {
     /// opened and the gesture is sent once more. A gesture that failed
     /// halfway is never repeated.
     pub async fn send_gesture(&mut self, gesture: Gesture) -> Res<()> {
+        crate::ipc::check_client()?;
         self.retire_pending_ax();
+        #[cfg(test)]
+        if let Some(sent) = &mut self.simulated_gestures {
+            sent.push(gesture);
+            return Ok(());
+        }
         for attempt in 0..2 {
             let input = self.ensure_input().await?;
             let before = input.reports_sent();
@@ -944,8 +961,14 @@ impl Session {
             if let Some(why) = e.downcast_ref::<Unaimed>() {
                 return Err(unaimed(why));
             }
+            // A refused press is not a broken HID connection. Keep the
+            // session and never retry it on another connection.
+            if let Some(failure) = e.downcast_ref::<Fail>() {
+                return Err(failure.clone());
+            }
             let untouched = input.reports_sent() == before;
             self.drop_input();
+            crate::ipc::check_client()?;
             if attempt == 0 && untouched {
                 crate::device::ax::trace(|| format!("gesture not sent ({e:#}); trying once on a new session"));
                 eprintln!("[{}] input connection was closed ({e:#}); sending again on a new session", crate::clock::now_utc());

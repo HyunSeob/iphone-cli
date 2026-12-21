@@ -206,7 +206,7 @@ Scripts, MCP and batch also take an object: `{label, label_contains, label_regex
 
 A pending read returns `ok: true` and CLI exit code 3 so that shell chains stop before using a missing screen. `batch`, `script` and `run` follow the same table (1 when nothing went out). The one `ok: false` with `outcome: "done"` is `scroll --until` that did not find its target: the scrolls did go out, so it is not `not_sent`; the result has `error.code: "not_found"`, `found: false`, exit code 1. Trying again is safe, but the screen has moved by those scrolls.
 
-A caller that ends `iph` itself, with a time limit of its own, gets no result at all. Treat that as `unknown`: the command may still be running. Do not resend the input; run `iph read`, which waits for whatever is still running.
+If a caller kills `iph` on timeout and gets no result, treat the outcome as `unknown`. Input already sent cannot be undone. Do not resend it. Run `iph read` to check the screen after any action in progress and its cleanup finish.
 
 The phone does not acknowledge touch reports. So results separate `sent` from `verified` (the screen was read again afterwards), and taps, typing and scrolls report `screen_changed`. When another app came to the front, `app_changed: true` is added.
 
@@ -459,7 +459,9 @@ No. Touch and text input rely on `com.apple.coredevice.displayservice`, introduc
 
 ## How it is put together
 
-One `iph` call is one request over a Unix socket (`~/Library/Application Support/iph/<udid>.sock`) to a resident process (`iph daemon`, started by the first call). It keeps the tunnel, the accessibility subscription and the touch-input session open per phone and handles requests one at a time. A request whose caller goes away while it waits for its turn (killed, or cut off by a time limit of its own) is not run; one that is already running finishes. It exits after 30 minutes without requests.
+One `iph` call is one request over a Unix socket (`~/Library/Application Support/iph/<udid>.sock`) to a resident process (`iph daemon`, started by the first call). It keeps the tunnel, the accessibility subscription and the touch-input session open per phone and handles requests one at a time. It exits after 30 minutes without requests.
+
+When the daemon detects that a caller has disconnected, it skips a queued request or stops sending new input for a running one. For example, `scroll --until` finishes a drag already in progress through finger lift, then stops.
 
 ```
 iph (CLI) ─┐
