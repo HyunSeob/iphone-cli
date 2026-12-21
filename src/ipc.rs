@@ -2,7 +2,10 @@
 //! pipe on Windows. Either way one connection carries one request line and
 //! one reply line.
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use futures_util::{FutureExt, future::{BoxFuture, Shared}};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+
+use crate::reply::{Fail, Res};
 
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
@@ -10,6 +13,56 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 pub type Stream = Box<dyn Duplex>;
 
 pub use imp::{Listener, cleanup, connect};
+
+/// After writing the request line the client only reads. EOF or a read
+/// error means it is no longer waiting for the answer.
+pub(crate) async fn client_left(mut client: impl AsyncRead + Unpin) {
+    let mut byte = [0u8; 1];
+    while matches!(client.read(&mut byte).await, Ok(n) if n > 0) {}
+}
+
+tokio::task_local! {
+    // One sticky EOF per dispatch, including nested batch and script calls.
+    // Poll the socket at the point of use, without a separate watcher task
+    // or cancellation state on the reusable phone session.
+    static LEFT: Shared<BoxFuture<'static, ()>>;
+}
+
+pub(crate) async fn with_client<T>(
+    client: impl AsyncRead + Unpin + Send + 'static,
+    work: impl Future<Output = T>,
+) -> (T, bool) {
+    let left = client_left(client).boxed().shared();
+    let result = LEFT.scope(left.clone(), work).await;
+    (result, left.now_or_never().is_some())
+}
+
+pub(crate) async fn disconnected() {
+    match LEFT.try_with(Clone::clone) {
+        Ok(left) => left.await,
+        Err(_) => std::future::pending().await, // outside a daemon request
+    }
+}
+
+pub(crate) fn check_client() -> Res<()> {
+    if disconnected().now_or_never().is_some() {
+        return Err(client_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn client_error() -> Fail {
+    Fail::unknown("client_disconnected", "the client left while the command was running")
+}
+
+/// Only for cancellation-safe waits. Never drop a gesture or cleanup mid-flight.
+pub(crate) async fn wait<T>(work: impl Future<Output = T>) -> Res<T> {
+    tokio::select! {
+        biased;
+        () = disconnected() => Err(client_error()),
+        result = work => Ok(result),
+    }
+}
 
 #[cfg(unix)]
 mod imp {

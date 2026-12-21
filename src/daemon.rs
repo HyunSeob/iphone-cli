@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     sync::{Mutex, MutexGuard},
 };
 
@@ -141,13 +141,9 @@ struct Shared {
 /// sends means it stopped waiting: killed, or cut off by a caller with a time
 /// limit of its own.
 pub async fn turn<'a, T>(client: &mut (impl AsyncRead + Unpin), lock: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
-    let left = async {
-        let mut byte = [0u8; 1];
-        while matches!(client.read(&mut byte).await, Ok(n) if n > 0) {}
-    };
     tokio::select! {
         biased;
-        () = left => None,
+        () = ipc::client_left(client) => None,
         guard = lock.lock() => Some(guard),
     }
 }
@@ -204,7 +200,11 @@ async fn handle(stream: ipc::Stream, shared: Arc<Shared>) -> Result<()> {
                 return Ok(());
             };
             let work = Box::pin(dispatch(&mut session, cmd, &req.args));
-            let result = match tokio::time::timeout(budget(cmd), work).await {
+            // Disconnect is cooperative. Keep the lock through release and
+            // cleanup, with the original timeout still bounding the whole run.
+            let (result, left) = ipc::with_client(read, tokio::time::timeout(budget(cmd), work)).await;
+            let result = match result {
+                Ok(_) if left => Err(ipc::client_error()),
                 Ok(r) => r,
                 Err(_) => {
                     // Whatever was in flight is abandoned with its connections.
@@ -220,6 +220,11 @@ async fn handle(stream: ipc::Stream, shared: Arc<Shared>) -> Result<()> {
                 }
             };
             let status = match &result {
+                Err(_) if left => {
+                    log(&format!("{cmd}: the client left during execution; input may have gone out"));
+                    session.expire_cached_screen();
+                    "abandoned"
+                }
                 Ok(fields) if fields.get("state").and_then(Value::as_str) == Some("pending") => "pending",
                 Ok(_) => "ok",
                 Err(f) if f.extra.contains_key("ax_pending") => "pending",
@@ -233,6 +238,10 @@ async fn handle(stream: ipc::Stream, shared: Arc<Shared>) -> Result<()> {
             let reply = envelope(result, started);
             session.close_input_if_unheld().await;
             session.sweep().await;
+            if left {
+                *shared.last_request.lock().unwrap() = Instant::now();
+                return Ok(());
+            }
             reply
         }
     };

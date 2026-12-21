@@ -39,7 +39,7 @@ This is a real phone with the user's accounts on it. A tap cannot be taken back,
 | `not_sent` | Nothing reached the phone. Fix the cause (`error.code`, `error.hint`) and try again. |
 | `unknown` | Input may have reached the phone. Do not send it again: a second tap on a button that did work is a double order or a double message. Run `iph read` and look. |
 
-If your own time limit ends an `iph` call before it prints a result, treat it as `unknown`: the command may still be running. Do not send the input again. Run `iph read`, which waits for whatever is still running; if that read is cut off too, repeat the read, not the input.
+If your time limit kills `iph` before it prints a result, treat the outcome as `unknown`. The daemon stops sending new input when it detects the disconnect. A gesture in progress can still finish. Do not resend the input. Run `iph read` to check the screen. If that read times out too, repeat only the read.
 
 Frequent `error.code`s: `not_found` (`screen_summary.labels` shows what is on screen; scroll or go to the right screen), `ambiguous_selector` (`candidates` lists the matches; narrow with `role=`, `within=`, `index=`), `covered` (something overlaps the target; scroll), `no_focused_field` (tap the text field first).
 

@@ -793,6 +793,7 @@ impl Session {
         }
         let mut spots = Vec::with_capacity(targets.len());
         for target in targets {
+            crate::ipc::check_client()?;
             spots.push(match target {
                 Target::Selector(sel) => {
                     let el = resolve_one(sel, &screen)?;
@@ -827,6 +828,7 @@ impl Session {
         let located = self.locate(targets, Fresh::MaxAge(CONFIRMED_REUSE)).await.ok()?;
         let ax = self.ax.as_mut()?;
         for app in &dump.applications {
+            crate::ipc::check_client().ok()?;
             let was = dump.elements.get(app).map(|raw| crate::ax::tree::children_of(raw, false))?;
             let now: Vec<ObjKey> = ax
                 .ask(*app, attrs::VISIBLE_CHILDREN, ASK_WAIT)
@@ -841,6 +843,7 @@ impl Session {
             }
         }
         for spot in &located.1 {
+            crate::ipc::check_client().ok()?;
             let el = spot.element.as_ref()?;
             let now = ax
                 .ask(el.key?, attrs::FRAME, ASK_WAIT)
@@ -1226,6 +1229,7 @@ impl Session {
     }
 
     pub(crate) async fn scroll_step_at(&mut self, direction: &str, x: Option<f64>) -> Res<(bool, Option<Screen>)> {
+        crate::ipc::check_client()?;
         let (w, h) = self.screen_size().await?;
         let cx = x.unwrap_or(w / 2.0);
         let (from, to) = match direction {
@@ -1397,6 +1401,7 @@ impl Session {
         let bundle = self.resolve_bundle(&args.app).await?;
         let mut svc = self.app_service().await?;
         let arguments: Vec<&str> = args.arguments.iter().map(String::as_str).collect();
+        crate::ipc::check_client()?;
         self.retire_pending_ax();
         let launch_began = Instant::now();
         // From here the launch request may have reached the phone.
@@ -1532,7 +1537,7 @@ impl Session {
             return Err(Fail::not_sent("keyboard_failed", format!("{e:#}")));
         }
         if !args.text.is_empty()
-            && let Err(e) = Clipboard::set_text(&adapter, port, &args.text).await {
+            && let Err(e) = Clipboard::set_text(&adapter, port, &args.text, false).await {
                 let _ = input.keyboard_detach().await;
                 self.invalidate_readings();
                 return Err(Fail::not_sent("clipboard_failed", e));
@@ -1762,8 +1767,11 @@ impl Clipboard {
         Peek::Unknown
     }
 
-    async fn set_text(adapter: &crate::tcp::handle::AdapterHandle, port: u16, text: &str) -> Result<(), String> {
+    async fn set_text(adapter: &crate::tcp::handle::AdapterHandle, port: u16, text: &str, restoring: bool) -> Result<(), String> {
         let mut clip = Self::connect(adapter, port).await?;
+        if !restoring {
+            crate::ipc::check_client().map_err(|e| e.to_string())?;
+        }
         let general = idevice::core_device::GENERAL_PASTEBOARD;
         match tokio::time::timeout(Duration::from_secs(8), clip.set_text(text, general)).await {
             Ok(Ok(())) => Ok(()),
@@ -1797,7 +1805,7 @@ impl Clipboard {
         }
         let general = idevice::core_device::GENERAL_PASTEBOARD;
         let wrote = match &self.before {
-            Peek::Text(text) => Self::set_text(adapter, port, text).await.is_ok(),
+            Peek::Text(text) => Self::set_text(adapter, port, text, true).await.is_ok(),
             Peek::Image(uti, bytes) => match Self::connect(adapter, port).await {
                 Ok(mut clip) => {
                     matches!(
@@ -1810,7 +1818,7 @@ impl Clipboard {
             // The clipboard was empty, or what was there is gone: either way
             // the typed text does not stay behind.
             Peek::Empty | Peek::AppContent | Peek::Unknown => {
-                let _ = Self::set_text(adapter, port, "").await;
+                let _ = Self::set_text(adapter, port, "", true).await;
                 return matches!(self.before, Peek::Empty);
             }
         };

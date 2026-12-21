@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Result;
 use idevice::core_device::hid::TouchscreenContact;
 
-use crate::device::input::normalize;
+use crate::device::input::{before_press, normalize};
 
 /// The pair's contact identities. The one-finger path reports identity 2
 /// (`TOUCHSCREEN_STATE_CONTACT` is `0xC0 | 2`), so the two never collide.
@@ -169,6 +169,9 @@ pub(crate) async fn play(
     for frame in &plan.frames {
         tokio::time::sleep_until(start + frame.at).await;
         if frame.touching() {
+            if held.is_none() {
+                before_press()?;
+            }
             *held = Some(frame.contacts);
         }
         if let Err(e) = send(&frame.contacts).await {
@@ -352,6 +355,27 @@ mod tests {
         assert_eq!(sent.len(), plan.frames.len());
         assert!(held.is_none());
         assert!(sent.last().unwrap().iter().all(|c| !c.touching));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_allows_the_lift_but_no_second_pinch() {
+        let plan = plan(&spec(2.0, 0.0)).unwrap();
+        let (client, socket) = tokio::io::duplex(64);
+        let mut client = Some(client);
+        let (mut sent, mut held) = (Vec::new(), None);
+        let (_, left) = crate::ipc::with_client(socket, async {
+            play(&plan, &mut held, async |contacts: &[TouchscreenContact]| {
+                sent.push(contacts.to_vec());
+                drop(client.take());
+                Ok(())
+            }).await.unwrap();
+            assert!(held.is_none());
+            assert!(sent.last().unwrap().iter().all(|c| !c.touching));
+            let next = play(&plan, &mut held, async |_: &[TouchscreenContact]| panic!("unexpected press")).await;
+            assert!(next.is_err());
+            assert!(held.is_none());
+        }).await;
+        assert!(left);
     }
 
     #[tokio::test(start_paused = true)]
