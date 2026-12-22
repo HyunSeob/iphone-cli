@@ -19,6 +19,7 @@ use std::{
 use serde_json::{Value, json};
 
 const PHONE: &str = "00000000-DIAG-TEST-PHONE";
+const MAC: &str = "02:ab:cd:ef:11:22";
 
 struct Fixture {
     dir: PathBuf,
@@ -182,6 +183,7 @@ fn serve(
                     }
                     "ProductVersion" => json!("27.0.1"),
                     "ProductType" => json!("iPhoneTest,1"),
+                    "WiFiAddress" => json!(MAC),
                     _ => json!("fixture"),
                 };
                 let mut payload = Vec::new();
@@ -223,7 +225,13 @@ fn no_device_report_keeps_original_failed_command_and_diagnostics_without_daemon
 #[test]
 fn wifi_observation_preserves_usb_facts_after_device_disappears() {
     let fixture = Fixture::new(true, false, true);
-    let (_, report) = fixture.run(&[
+    std::fs::create_dir_all(fixture.dir.join("state")).unwrap();
+    std::fs::write(
+        fixture.dir.join(format!("state/{PHONE}.log")),
+        format!("connection failed: {PHONE} {MAC} 127.0.0.1:62078"),
+    )
+    .unwrap();
+    let (response, report) = fixture.run(&[
         "diagnose",
         "--wifi",
         "--duration",
@@ -233,7 +241,21 @@ fn wifi_observation_preserves_usb_facts_after_device_disappears() {
         "--",
         "devices",
     ]);
-    assert_eq!(report["selected_udid"], PHONE, "{}", report["snapshots"]);
+    assert_eq!(response["redacted"], true);
+    assert_eq!(report["redacted"], true);
+    assert_eq!(report["selected_udid"], "<DEVICE_1>");
+    assert_eq!(
+        report["snapshots"][0]["raw_usbmuxd"]["response"]["DeviceList"][0]["Properties"]["SerialNumber"],
+        report["selected_udid"]
+    );
+    assert_eq!(
+        report["snapshots"][0]["probes"][0]["values"]["WiFiAddress"],
+        "<MAC_1>"
+    );
+    assert_eq!(
+        report["daemon_logs"][0]["text"],
+        "connection failed: <DEVICE_1> <MAC_1> <IP_1>:62078"
+    );
     assert_eq!(
         report["snapshots"][0]["probes"][0]["values"]["EnableWifiConnections"],
         false
@@ -248,6 +270,9 @@ fn wifi_observation_preserves_usb_facts_after_device_disappears() {
         true
     );
     let text = report.to_string();
+    for raw in [PHONE, MAC, "127.0.0.1"] {
+        assert!(!text.contains(raw), "unmasked {raw}");
+    }
     assert!(text.contains("EnableWifiConnections=false"));
     assert!(text.contains("Verify their identity"));
     assert!(text.contains("no cached Wi-Fi address"));
@@ -255,8 +280,37 @@ fn wifi_observation_preserves_usb_facts_after_device_disappears() {
         report["reproduction"]["args"]
             .as_array()
             .unwrap()
-            .contains(&json!(PHONE))
+            .contains(&report["selected_udid"])
     );
+}
+
+#[test]
+fn no_redact_keeps_original_values_and_warns_against_sharing() {
+    let fixture = Fixture::new(true, false, true);
+    let output = fixture
+        .command()
+        .env("IPH_LANG", "en")
+        .args(["diagnose", "--no-redact", "-o", "private.txt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(fixture.dir.join("private.txt")).unwrap()).unwrap();
+    assert_eq!(response["redacted"], false);
+    assert_eq!(report["redacted"], false);
+    assert_eq!(report["selected_udid"], PHONE);
+    assert_eq!(
+        report["snapshots"][0]["probes"][0]["values"]["WiFiAddress"],
+        MAC
+    );
+    assert_eq!(
+        report["environment"]["variables"]["USBMUXD_SOCKET_ADDRESS"],
+        fixture.address
+    );
+    let hint = response["hint"].as_str().unwrap();
+    assert!(hint.contains("Do not attach"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(hint));
 }
 
 #[test]
@@ -315,6 +369,7 @@ fn interrupted_observation_saves_a_readable_partial_report() {
     let fixture = Fixture::new(false, false, true);
     let child = fixture
         .command()
+        .env("IPH_UDID", PHONE)
         .args([
             "diagnose",
             "--wifi",
@@ -329,11 +384,16 @@ fn interrupted_observation_saves_a_readable_partial_report() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let path = fixture.dir.join("interrupted.txt");
+    let mut checkpoint = None;
     while Instant::now() < deadline {
         let value = std::fs::read(&path)
             .ok()
             .and_then(|text| serde_json::from_slice::<Value>(&text).ok());
-        if value.is_some_and(|v| v["snapshots"].as_array().is_some_and(|s| !s.is_empty())) {
+        if value
+            .as_ref()
+            .is_some_and(|v| v["snapshots"].as_array().is_some_and(|s| !s.is_empty()))
+        {
+            checkpoint = value;
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -350,6 +410,12 @@ fn interrupted_observation_saves_a_readable_partial_report() {
     );
     let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(report["status"], "interrupted");
+    for saved in [checkpoint.unwrap(), report.clone()] {
+        assert_eq!(saved["selected_udid"], "<DEVICE_1>");
+        assert_eq!(saved["environment"]["variables"]["IPH_UDID"], "<DEVICE_1>");
+        assert!(!saved.to_string().contains(PHONE));
+        assert!(!saved.to_string().contains("127.0.0.1"));
+    }
     assert!(report["recent_events"].is_array());
 }
 
