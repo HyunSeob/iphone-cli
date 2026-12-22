@@ -69,7 +69,7 @@ async fn request(socket: &mut dyn ReadWrite) -> Result<Discovery> {
     parse(&plist::from_bytes::<Value>(&bytes)?)
 }
 
-fn network_address(bytes: &[u8], interface: u32) -> Result<WifiAddress> {
+pub(crate) fn network_address(bytes: &[u8], interface: u32) -> Result<WifiAddress> {
     let family = match bytes {
         [16 | 28, family, ..] => u16::from(*family),
         [a, b, ..] => u16::from_le_bytes([*a, *b]),

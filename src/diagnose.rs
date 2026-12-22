@@ -1,5 +1,7 @@
 //! Collect an issue attachment without needing a selected or reachable phone.
 
+mod redact;
+
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,
@@ -39,6 +41,9 @@ pub struct Args {
     /// Save the attachment here (default: iph-diagnostics-<time>-<pid>.txt).
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+    /// Keep device IDs, MACs and IP addresses for private debugging. Do not share this file.
+    #[arg(long)]
+    pub no_redact: bool,
     /// Start with USB connected; observe discovery while you unplug it.
     #[arg(long)]
     pub wifi: bool,
@@ -56,6 +61,7 @@ pub struct Args {
 struct Report {
     path: PathBuf,
     data: Value,
+    redactor: Option<redact::Redactor>,
 }
 
 impl Report {
@@ -66,9 +72,11 @@ impl Report {
             .create_new(true)
             .open(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
-        let report = Self {
+        let mut report = Self {
             path,
+            redactor: (!args.no_redact).then(redact::Redactor::default),
             data: json!({
+                "redacted": !args.no_redact,
                 "schema_version": 1, "status": "collecting", "started_at": crate::clock::now_utc(),
                 "started_unix_ms": events::now_ms(), "wifi_observation": args.wifi,
                 "observation_seconds": if args.wifi { args.duration } else { 5 },
@@ -81,12 +89,15 @@ impl Report {
         Ok(report)
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&mut self) -> Result<()> {
+        // Apply the same policy to every checkpoint, even if collection never finishes.
+        // Keep the originals in memory for probes, command execution and log lookup.
+        let redacted = self.redactor.as_mut().map(|r| r.report(&self.data));
         let mut file = paths::private_file()
             .write(true)
             .truncate(true)
             .open(&self.path)?;
-        serde_json::to_writer_pretty(&mut file, &self.data)?;
+        serde_json::to_writer_pretty(&mut file, redacted.as_ref().unwrap_or(&self.data))?;
         file.write_all(b"\n")?;
         file.sync_data()?;
         Ok(())
@@ -109,6 +120,19 @@ pub async fn run(args: Args, flag: Option<String>) -> Res {
         std::path::absolute(path).map_err(|e| Fail::not_sent("diagnostic_file", e.to_string()))?;
     let mut report = Report::new(path, &args)
         .map_err(|e| Fail::not_sent("diagnostic_file", format!("{e:#}")))?;
+    let hint = if args.no_redact {
+        let warning = t(
+            "식별자와 주소가 그대로 저장됩니다. 이 파일은 공개 이슈에 첨부하지 마세요.",
+            "Identifiers and addresses are unredacted. Do not attach this file to a public issue.",
+        );
+        eprintln!("{warning}");
+        warning
+    } else {
+        t(
+            "기기 이름, 경로, 명령 인자, 화면 내용 등 개인정보가 남아 있는지 확인한 뒤 GitHub 이슈에 첨부하세요.",
+            "Review device names, paths, arguments and screen content for private data before attaching this file to a GitHub issue.",
+        )
+    };
     eprintln!(
         "{} {}",
         t("진단 파일을 수집합니다:", "Collecting diagnostics:"),
@@ -139,8 +163,8 @@ pub async fn run(args: Args, flag: Option<String>) -> Res {
         .save()
         .map_err(|e| Fail::not_sent("diagnostic_file", format!("{e:#}")))?;
     Ok(
-        fields! { "report": report.path, "interrupted": interrupted, "findings": report.data["findings"],
-        "hint": t("GitHub 이슈에 이 파일을 첨부해 주세요.", "Attach this file to your GitHub issue.") },
+        fields! { "report": report.path, "redacted": !args.no_redact, "interrupted": interrupted,
+        "findings": report.data["findings"], "hint": hint },
     )
 }
 
@@ -310,12 +334,11 @@ async fn reproduce(report: &mut Report, args: &Args, chosen: &Option<String>) ->
     report.data["reproduction"] = json!({ "command": exe, "args": argv, "status": "started", "started_at": crate::clock::now_utc() });
     report.save()?;
     eprintln!(
-        "{} {:?}",
+        "{}",
         t(
-            "문제 명령을 한 번 실행합니다:",
-            "Running the reproduction command once:"
-        ),
-        args.command
+            "문제 명령을 한 번 실행합니다.",
+            "Running the reproduction command once."
+        )
     );
     report.data["reproduction"] = capture(
         exe.as_os_str(),

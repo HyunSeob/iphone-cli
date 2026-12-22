@@ -4,14 +4,16 @@ body:
   - type: markdown
     attributes:
       value: |
-        Run `iph diagnose -- <failing iph command>` and attach the generated `.txt` file below.
+        Run `iph diagnose -- <failing iph command>` and review the generated `.txt` file before attaching it below.
         For USB working but Wi-Fi failing, start with USB connected, run `iph diagnose --wifi -- read`, and unplug when prompted.
         Commands after `--` run once. For example, `iph diagnose -- read --full`.
+
+        **Never attach a report made with `--no-redact`.** Check for `"redacted": true` and remove any private data from the file, commands and terminal output. Device names, paths and screen content can still appear.
   - type: textarea
     id: reproduce
     attributes:
       label: Steps to reproduce / 재현 순서
-      description: Include the exact command, connection method, and what you did before it failed.
+      description: Include the command with sensitive values replaced, the connection method, and what you did before it failed.
       placeholder: "1. Connect by USB…\n2. Run…\n3. Unplug…"
     validations:
       required: true
@@ -25,6 +27,6 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostic attachment / 진단 파일
-      description: Drag the generated iph-diagnostics-*.txt file here. If collection failed, paste its terminal output instead. If the phone was not detected, also include its model and iOS version.
+      description: Drag the generated iph-diagnostics-*.txt file here. If collection failed, paste its terminal output after removing private data. If the phone was not detected, also include its model and iOS version.
     validations:
       required: true
