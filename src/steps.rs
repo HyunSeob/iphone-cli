@@ -25,7 +25,7 @@ use crate::{
     fields,
     i18n::t,
     reply::{Fail, Res},
-    selector::{Selector, dedupe_targets},
+    selector::Selector,
 };
 
 const KINDS: &[&str] = &[
@@ -537,7 +537,7 @@ impl Session {
         let last: Option<Screen>;
         loop {
             let (_, screen) = self.screen(fresh, full, BuildOptions::default()).await?;
-            if let Some(el) = dedupe_targets(sel.find(&screen)).first() {
+            if let Some(el) = sel.find_targets(&screen).first() {
                 return Ok((*el).clone());
             }
             if started.elapsed() >= timeout {
@@ -563,7 +563,7 @@ impl Session {
     pub(crate) async fn settle_target(&mut self, sel: &Selector) -> Res<()> {
         let full = sel.needs_identifier();
         let place = |screen: &Screen| -> Option<(i64, i64, i64, i64)> {
-            match dedupe_targets(sel.find(screen)).as_slice() {
+            match sel.find_targets(screen).as_slice() {
                 [one] => one.frame.map(|f| {
                     (f.x.round() as i64, f.y.round() as i64, f.w.round() as i64, f.h.round() as i64)
                 }),
@@ -594,7 +594,7 @@ impl Session {
     /// again until two answers agree. False sends `settle_target` to full
     /// readings: no single match, no answer, or the element is gone.
     async fn held_still(&mut self, sel: &Selector, screen: &Screen) -> bool {
-        let el = match dedupe_targets(sel.find(screen)).as_slice() {
+        let el = match sel.find_targets(screen).as_slice() {
             [one] => (*one).clone(),
             _ => return false,
         };
@@ -641,7 +641,7 @@ impl Session {
         let needs_ids = sel.needs_identifier() || what == "identifier";
         for _ in 0..2 {
             let (_, again) = self.screen(Fresh::Force, needs_ids, BuildOptions::default()).await?;
-            let next = match dedupe_targets(sel.find(&again)).as_slice() {
+            let next = match sel.find_targets(&again).as_slice() {
                 [one] => apply_regex(take(one, what), pattern)?,
                 _ => None,
             };
@@ -672,7 +672,7 @@ impl Session {
         key: &[String],
     ) -> Res<Vec<Row>> {
         let mut out = Vec::new();
-        for el in dedupe_targets(row.find(screen)) {
+        for el in row.find_targets(screen) {
             let y = el.frame.map(|f| f.y).unwrap_or(0.0);
             // Two rows are the same row when label and value agree.
             let identity = format!(
@@ -749,7 +749,7 @@ impl Session {
         if let Some((sel, what, pattern, _)) = group {
             // Headings travel with the rows, so the same position logic that
             // keeps rows apart puts each heading where it belongs.
-            for el in dedupe_targets(sel.find(screen)) {
+            for el in sel.find_targets(screen) {
                 let Some(text) = apply_regex(take(el, what), pattern.as_deref())? else {
                     continue;
                 };

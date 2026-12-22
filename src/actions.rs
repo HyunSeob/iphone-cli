@@ -26,7 +26,7 @@ use crate::{
     fields,
     i18n::t,
     reply::{Fail, Res},
-    selector::{Selector, dedupe_targets},
+    selector::Selector,
 };
 
 /// How long after an input to ask for the new screen. Measured on iOS 27: a
@@ -447,7 +447,7 @@ pub fn parse_target(v: &Value) -> Res<Target> {
 
 /// The single element a selector names, or an error that lists what matched.
 pub fn resolve_one<'a>(sel: &Selector, screen: &'a Screen) -> Res<&'a Element> {
-    let matches = dedupe_targets(sel.find(screen));
+    let matches = sel.find_targets(screen);
     match matches.len() {
         1 => Ok(matches[0]),
         0 => Err(Fail::not_sent(
@@ -465,8 +465,8 @@ pub fn resolve_one<'a>(sel: &Selector, screen: &'a Screen) -> Res<&'a Element> {
             format!("{n} elements match {}", sel.describe()),
         )
         .hint(t(
-            "role=, within=, index= 으로 하나만 남게 좁히세요.",
-            "Narrow it to one with role=, within= or index=.",
+            "role= 또는 within=으로 좁히거나 후보 순서대로 index=0, index=1 등을 지정하세요.",
+            "Narrow with role= or within=, or use index=0 for the first candidate, index=1 for the second, and so on.",
         ))
         .with("selector", sel.describe())
         .with(
@@ -1264,7 +1264,7 @@ impl Session {
         let mut scrolls = 0u32;
         let (_, mut screen) = self.screen(Fresh::MaxAge(reuse()), full, BuildOptions::default()).await?;
         loop {
-            let matches = dedupe_targets(sel.find(&screen));
+            let matches = sel.find_targets(&screen);
             // Found means: on screen and tappable (not under a toolbar).
             if let Some(el) = matches.iter().find(|e| tap_point(e, &screen).is_ok()) {
                 if matches.len() > 1 {
