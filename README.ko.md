@@ -187,8 +187,8 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 - `id=…` 접근성 식별자, 또는 `iph read`가 준 요소 `id`. `id~=`, `id/정규식/`도 됩니다
 - `value="…"`, `value~=…`
 - `within="<셀렉터>"` 그 요소 안쪽만, `index=N` 0부터 세어 N번째를 선택합니다
-- `tap`과 `scroll --until`은 같은 위치에 같은 이름으로 표시된 버튼과 글자를 한 대상으로 셉니다. `ambiguous_selector` 오류가 나면 `candidates` 순서대로 선택하세요. 예를 들어 `index=1`은 두 번째 후보입니다.
-- `waitFor`, `readField`, `readList`의 행과 그룹도 같은 방식으로 셉니다. `iph find`, `within`의 범위 요소, `readList`의 열과 `until`은 개별 요소를 셉니다. `find` 결과에서 특정 요소를 누르려면 그 요소의 `id`를 쓰세요.
+- `tap`, `pinch --at`, `scroll --until`은 같은 위치에 같은 이름으로 표시된 버튼과 글자를 한 대상으로 셉니다. `ambiguous_selector` 오류가 나면 `candidates` 순서대로 선택하세요. 예를 들어 `index=1`은 두 번째 후보입니다.
+- 배치의 `assert`, 스크립트의 `waitFor`, `readField`, `readList`의 행과 그룹도 같은 방식으로 셉니다. `iph find`, `within`의 범위 요소, `readList`의 열과 `until`은 개별 요소를 셉니다. `find` 결과에서 특정 요소를 누르려면 그 요소의 `id`를 쓰세요.
 
 설정 앱의 행처럼 이름표가 `"Wi-Fi, HomeNet"`(이름, 값)인 경우, `label="Wi-Fi"`는 쉼표 앞 이름과도 맞습니다.
 

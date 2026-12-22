@@ -184,8 +184,8 @@ Standalone `iph read` and MCP `iph_read` return the screen as usual. After about
 - `id=…` matches the accessibility identifier or the element `id` from `iph read`; `id~=` and `id/regex/` work too
 - `value="…"`, `value~=…`
 - `within="<selector>"` only inside that element, `index=N` the Nth match (from 0)
-- `tap` and `scroll --until` count a button and its same-label text at the same position as one target. If you get `ambiguous_selector`, use the order in `candidates`. For example, `index=1` selects the second candidate.
-- `waitFor`, `readField`, and `readList` rows and groups count targets the same way. `iph find`, containers in `within`, and `readList` columns and `until` count individual elements. To tap a specific `find` result, use its `id`.
+- `tap`, `pinch --at`, and `scroll --until` count a button and its same-label text at the same position as one target. If you get `ambiguous_selector`, use the order in `candidates`. For example, `index=1` selects the second candidate.
+- Batch `assert`, `waitFor`, `readField`, and `readList` rows and groups count targets the same way. `iph find`, containers in `within`, and `readList` columns and `until` count individual elements. To tap a specific `find` result, use its `id`.
 
 Rows labelled `"name, value"` (as in Settings: `"Wi-Fi, HomeNet"`) also match `label="Wi-Fi"`.
 

@@ -29,8 +29,9 @@ No files, network or timers; Date, JSON, RegExp, Map and the rest of the languag
 const SELECTOR_DOC: &str = "Selector: a plain string is an exact label (the name part of a \"name, value\" row also counts). \
 Or combine terms: label=\"exact\", label~=\"contains\", label/regex/, role=button, id=<identifier or element id>, \
 value~=…, within=\"<selector>\", index=N. An object works too: {label, label_contains, label_regex, value, \
-value_contains, role, id, id_contains, id_regex, within, index}. For tap and scroll, index counts distinct targets from 0 \
-in ambiguous_selector candidate order. Find and within count individual elements. Use id to tap a specific find result.";
+value_contains, role, id, id_contains, id_regex, within, index}. For tap, pinch.at, and scroll.until, index counts distinct targets from 0 \
+in ambiguous_selector candidate order. Batch assert, waitFor, readField, and readList rows and groups also count targets. \
+Find, within containers, readList.columns, and readList.until count individual elements. Use id to tap a specific find result.";
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({

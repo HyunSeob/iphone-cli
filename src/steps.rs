@@ -1647,6 +1647,41 @@ mod tests {
     }
 
     #[test]
+    fn list_indices_count_targets_for_rows_and_groups_but_elements_for_columns() {
+        let item = |id: &str, role: &str, label: &str, y: i32, h: i32| {
+            json!({
+                "id": id, "role": role, "label": label, "value": id,
+                "frame": { "x": 0, "y": y, "w": 300, "h": h },
+            })
+        };
+        let screen: Screen = serde_json::from_value(json!({
+            "width": 300, "height": 500, "apps": [],
+            "elements": [
+                item("group-a", "header", "Group", 0, 30),
+                item("group-a-text", "text", "Group", 0, 30),
+                item("row-a", "button", "Row", 30, 100),
+                item("row-a-text", "text", "Row", 30, 100),
+                item("group-b", "header", "Group", 130, 30),
+                item("row-b", "button", "Row", 160, 100),
+                item("first", "button", "Cell", 170, 30),
+                item("first-text", "text", "Cell", 170, 30),
+                item("second", "button", "Cell", 210, 30),
+            ],
+        })).unwrap();
+        let row = Selector::parse("label=Row index=1").unwrap();
+        let group = (Selector::parse("label=Group index=1").unwrap(), "value".into(), None, "group".into());
+        let columns = json!({
+            "row": "value",
+            "cell": { "selector": "label=Cell index=1", "take": "value" },
+        });
+        let page = Session::list_page(&screen, &row, columns.as_object(), &[], Some(&group)).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].value[GROUP_MARK], "group-b");
+        assert_eq!(page[1].value["row"], "row-b");
+        assert_eq!(page[1].value["cell"], "first-text");
+    }
+
+    #[test]
     fn a_key_column_keeps_a_row_whose_text_changed_from_counting_twice() {
         // A world clock: the minute turns between two readings of the list.
         let screen = |minute: u32, top: f64, cities: &[&str]| -> Screen {
