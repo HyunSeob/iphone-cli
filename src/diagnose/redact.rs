@@ -132,21 +132,6 @@ impl Redactor {
     }
 
     fn text(&mut self, text: &str) -> String {
-        // A serial in a path, command or log can also be a nonstandard
-        // usbmuxd ID. Match those as whole tokens to avoid replacing short
-        // strings inside ordinary words.
-        static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)[a-z0-9_-]+").unwrap());
-        let text = if self.other_ids.is_empty() {
-            std::borrow::Cow::Borrowed(text)
-        } else {
-            WORD.replace_all(text, |caps: &Captures| {
-                self.other_ids
-                    .get(&caps[0].to_ascii_lowercase())
-                    .cloned()
-                    .unwrap_or_else(|| caps[0].to_owned())
-            })
-        };
-
         // Keep ports, IPv6 zones and CIDR prefixes. Parse IPv6 candidates
         // to give expanded and compressed forms the same alias.
         static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
@@ -156,41 +141,70 @@ impl Redactor {
           | (?P<ip>
                 (?:[a-f0-9]{1,4}:){7}[a-f0-9]{1,4}
               | (?:[a-f0-9]{1,4}:){6}(?:[0-9]{1,3}\.){3}[0-9]{1,3}
-              | (?:\b[a-f0-9]{1,4}(?::[a-f0-9]{1,4}){0,6}|\B)::(?:[a-f0-9]{1,4}:){0,6}
-                (?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[a-f0-9]{0,4})
+              | (?:\b[a-f0-9]{1,4}(?::[a-f0-9]{1,4}){0,6}|\B)::
+                (?:(?:[a-f0-9]{1,4}:){0,6}(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[a-f0-9]{1,4}\b))?
               | (?:[0-9]{1,3}\.){3}[0-9]{1,3}
             )
-          | (?P<mac>
-                \b(?:[a-f0-9]{1,2}:){5}[a-f0-9]{1,2}\b
+          | [a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12} # UUID, not a compact MAC
+          | (?:\b|_) (?P<mac>
+                (?:[a-f0-9]{1,2}:){5}[a-f0-9]{1,2}
               | (?:[a-f0-9]{2}-){5}[a-f0-9]{2}
-              | \b(?:[a-f0-9]{2}\x20){5}[a-f0-9]{2}\b
-              | \b(?:[a-f0-9]{4}\.){2}[a-f0-9]{4}\b
+              | (?:[a-f0-9]{2}\x20){5}[a-f0-9]{2}\b
+              | (?:[a-f0-9]{4}\.){2}[a-f0-9]{4}\b
+              | [a-f0-9]{12}\b
             )
-          | \b[a-f0-9]{12}\b
         ",
             )
             .unwrap()
         });
-        TOKENS
-            .replace_all(&text, |caps: &Captures| {
-                let s = &caps[0];
-                if caps.name("udid").is_some() {
-                    return self.device(s);
-                }
-                if caps.name("mac").is_some() {
-                    return alias(&mut self.macs, mac_key(s), "MAC");
-                }
-                if let Ok(ip) = s.parse::<IpAddr>() {
-                    return alias(&mut self.ips, ip, "IP");
-                }
-                // Only treat 12 bare hex digits as a MAC when confirmed by
-                // WiFiAddress or a delimited MAC; UUIDs have a 12-digit tail.
-                self.macs
-                    .get(&mac_key(s))
-                    .cloned()
-                    .unwrap_or_else(|| s.to_owned())
-            })
-            .into_owned()
+        let masked = TOKENS.replace_all(text, |caps: &Captures| {
+            let s = &caps[0];
+            if caps.name("udid").is_some() {
+                return self.device(s);
+            }
+            if let Some(mac) = caps.name("mac") {
+                let id = alias(&mut self.macs, mac_key(mac.as_str()), "MAC");
+                return if s.starts_with('_') {
+                    format!("_{id}")
+                } else {
+                    id
+                };
+            }
+            if let Ok(ip) = s.parse::<IpAddr>() {
+                return alias(&mut self.ips, ip, "IP");
+            }
+            s.to_owned()
+        });
+        if self.other_ids.is_empty() {
+            return masked.into_owned();
+        }
+
+        // Match nonstandard serials only after protecting network addresses.
+        // Short IDs and ordinary words like "wifi" need explicit device context.
+        static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)[a-z0-9_-]+").unwrap());
+        WORD.replace_all(&masked, |caps: &Captures| {
+            let token = caps.get(0).unwrap();
+            let s = token.as_str();
+            let Some(id) = self.other_ids.get(&s.to_ascii_lowercase()) else {
+                return s.to_owned();
+            };
+            let before = &masked[..token.start()];
+            let after = &masked[token.end()..];
+            let distinctive = s.len() >= 8 && s.bytes().any(|b| !b.is_ascii_alphabetic());
+            if distinctive
+                || before.ends_with("device ")
+                || before.ends_with("candidates for ")
+                || before.ends_with("--udid ")
+                || before.ends_with("--udid=")
+                || before.trim_end_matches(['"', ' ', ':']).ends_with("udid")
+                || after.starts_with(".log")
+            {
+                id.clone()
+            } else {
+                s.to_owned()
+            }
+        })
+        .into_owned()
     }
 }
 
@@ -248,8 +262,50 @@ mod tests {
             r.text("2:ab:cd:ef:11:22 02 ab cd ef 11 22 02ab.cdef.1122"),
             "<MAC_1> <MAC_1> <MAC_1>"
         );
+        assert_eq!(r.text("raw_02:ab:cd:ef:11:22"), "raw_<MAC_1>");
+        assert_eq!(r.text("failed:02:ab:cd:ef:11:22"), "failed:<MAC_1>");
         let timestamp = "2026-12-22T12:34:56Z 12:34:56.123 27.0.1 iphone_cli::device::conn";
         assert_eq!(r.text(timestamp), timestamp);
+    }
+
+    #[test]
+    fn error_punctuation_does_not_expose_compressed_ipv6() {
+        let mut r = Redactor::default();
+        assert_eq!(
+            r.text("connect 2001:db8::abcd: connection refused, ::1: timeout"),
+            "connect <IP_1>: connection refused, <IP_2>: timeout"
+        );
+        assert_eq!(r.text("2001:db8::abcd:62078"), "<IP_1>:62078");
+        assert_eq!(r.text("2001:db8::"), "<IP_3>");
+    }
+
+    #[test]
+    fn compact_macs_are_protected_from_the_first_checkpoint() {
+        let mut r = Redactor::default();
+        assert_eq!(r.text("02abcdef1122@phone"), "<MAC_1>@phone");
+        assert_eq!(r.text("02abcdef1122 02:ab:cd:ef:11:22"), "<MAC_1> <MAC_1>");
+        let uuid = "12345678-1234-1234-1234-abcdef012345";
+        assert_eq!(r.text(uuid), uuid);
+    }
+
+    #[test]
+    fn ambiguous_ids_do_not_change_addresses_or_transport_names() {
+        let mut r = Redactor::default();
+        let out = r.report(&json!({
+            "selected_udid": "1", "args": ["--udid", "wifi"], "connection": "wifi",
+            "error": "device 1 is not connected at 192.0.2.1:1",
+            "text": r#"{"udid":"wifi","connection":"wifi"}"#,
+            "path": "/tmp/1.log",
+        }));
+        assert_eq!(out["selected_udid"], "<DEVICE_1>");
+        assert_eq!(out["args"][1], "<DEVICE_2>");
+        assert_eq!(out["connection"], "wifi");
+        assert_eq!(
+            out["error"],
+            "device <DEVICE_1> is not connected at <IP_1>:1"
+        );
+        assert_eq!(out["text"], r#"{"udid":"<DEVICE_2>","connection":"wifi"}"#);
+        assert_eq!(out["path"], "/tmp/<DEVICE_1>.log");
     }
 
     #[test]
