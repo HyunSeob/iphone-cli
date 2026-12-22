@@ -118,7 +118,7 @@ Every command outputs JSON by default; pass `--human` for human-readable output.
 - `id=...`, `id~=...`, `id/regex/` (accessibility identifier or element id)
 - `value="..."`, `value~=...`
 - `within="<selector>"`, `index=N` (0-based)
-- Multiple matches return `ambiguous_selector` with `candidates`; nothing is guessed.
+- For `tap`, `pinch --at`, and `scroll --until`, `index` follows the order in `ambiguous_selector`'s `candidates` after merging duplicate targets. Batch `assert`, `waitFor`, `readField`, and `readList` rows and groups also count targets. `find`, `within` containers, and `readList` columns and `until` count individual elements. Use `id` to tap a specific `find` result.
 - Scripts, MCP, and batch also accept selector objects: `{label, label_contains, label_regex, value, value_contains, value_regex, role, id, id_contains, id_regex, within, index}`.
 
 ---

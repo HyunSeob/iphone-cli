@@ -300,10 +300,19 @@ impl Selector {
         true
     }
 
-    /// All matches in reading order. `index` picks one of them.
+    /// Count individual elements for find, within, and list column/stop queries.
     pub fn find<'a>(&self, screen: &'a Screen) -> Vec<&'a Element> {
+        self.apply_index(self.matches(screen))
+    }
+
+    /// Count distinct targets in the same order as ambiguous_selector candidates.
+    pub fn find_targets<'a>(&self, screen: &'a Screen) -> Vec<&'a Element> {
+        self.apply_index(dedupe_targets(self.matches(screen)))
+    }
+
+    fn matches<'a>(&self, screen: &'a Screen) -> Vec<&'a Element> {
         let containers: Option<Vec<&Element>> = self.within.as_ref().map(|w| w.find(screen));
-        let mut out: Vec<&Element> = screen
+        screen
             .elements
             .iter()
             .filter(|el| self.matches_own(el))
@@ -311,11 +320,14 @@ impl Selector {
                 None => true,
                 Some(cs) => cs.iter().any(|c| is_inside(el, c, screen)),
             })
-            .collect();
-        if let Some(i) = self.index {
-            out = out.get(i).map(|e| vec![*e]).unwrap_or_default();
+            .collect()
+    }
+
+    fn apply_index<'a>(&self, matches: Vec<&'a Element>) -> Vec<&'a Element> {
+        match self.index {
+            Some(i) => matches.get(i).copied().into_iter().collect(),
+            None => matches,
         }
-        out
     }
 }
 
@@ -495,6 +507,47 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].id, "b");
         assert_eq!(dedupe_targets(vec![&a, &b, &c]).len(), 2);
+    }
+
+    #[test]
+    fn index_selects_the_candidate_shown_by_resolve_one() {
+        use crate::actions::resolve_one;
+
+        let mut s = screen();
+        s.elements.extend([
+            el("a-button", "button", "Open", (20.0, 200.0, 100.0, 50.0)),
+            el("a-text", "text", "Open", (30.0, 210.0, 60.0, 20.0)),
+            el("b-button", "button", "Open", (20.0, 300.0, 100.0, 50.0)),
+        ]);
+        let err = resolve_one(&Selector::parse("Open").unwrap(), &s).unwrap_err();
+        assert_eq!(err.code, "ambiguous_selector");
+        let candidates = err.extra["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        for (i, candidate) in candidates.iter().enumerate() {
+            let sel = Selector::parse(&format!("label=Open index={i}")).unwrap();
+            assert_eq!(resolve_one(&sel, &s).unwrap().id, candidate["id"]);
+        }
+        let past_end = Selector::parse("label=Open index=2").unwrap();
+        assert_eq!(resolve_one(&past_end, &s).unwrap_err().code, "not_found");
+    }
+
+    #[test]
+    fn find_and_within_keep_element_indices_when_targets_merge() {
+        let mut s = screen();
+        s.elements.extend([
+            el("title", "text", "Open", (30.0, 210.0, 60.0, 20.0)),
+            el("button", "button", "Open", (20.0, 200.0, 100.0, 50.0)),
+            el("icon", "image", "Arrow", (95.0, 210.0, 20.0, 20.0)),
+        ]);
+        let mut sel = Selector::from_value(&serde_json::json!({"label": "Open", "index": 0})).unwrap();
+        assert_eq!(sel.find(&s)[0].id, "title");
+        assert_eq!(sel.find_targets(&s)[0].id, "button");
+        sel.index = Some(1);
+        assert_eq!(sel.find(&s)[0].id, "button");
+        assert!(sel.find_targets(&s).is_empty());
+
+        let scoped = Selector::parse(r#"label=Arrow within="label=Open index=1""#).unwrap();
+        assert_eq!(scoped.find_targets(&s)[0].id, "icon");
     }
 
     #[test]
