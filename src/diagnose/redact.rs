@@ -193,6 +193,7 @@ impl Redactor {
             let distinctive = s.len() >= 8 && s.bytes().any(|b| !b.is_ascii_alphabetic());
             if distinctive
                 || before.ends_with("device ")
+                || before.ends_with("daemon for ")
                 || before.ends_with("candidates for ")
                 || before.ends_with("--udid ")
                 || before.ends_with("--udid=")
@@ -295,6 +296,7 @@ mod tests {
             "selected_udid": "1", "args": ["--udid", "wifi"], "connection": "wifi",
             "error": "device 1 is not connected at 192.0.2.1:1",
             "text": r#"{"udid":"wifi","connection":"wifi"}"#,
+            "daemon_logs": [{"text": "daemon for wifi listening, build 0.1.20"}],
             "path": "/tmp/1.log",
         }));
         assert_eq!(out["selected_udid"], "<DEVICE_1>");
@@ -305,6 +307,10 @@ mod tests {
             "device <DEVICE_1> is not connected at <IP_1>:1"
         );
         assert_eq!(out["text"], r#"{"udid":"<DEVICE_2>","connection":"wifi"}"#);
+        assert_eq!(
+            out["daemon_logs"][0]["text"],
+            "daemon for <DEVICE_2> listening, build 0.1.20"
+        );
         assert_eq!(out["path"], "/tmp/<DEVICE_1>.log");
     }
 
