@@ -437,7 +437,11 @@ async fn run(cli: Cli) -> i32 {
         ),
         Cmd::Find { selector, all } => ("find", json!({ "selector": selector, "all": all })),
         Cmd::Tap { target, long, double, no_wait, expect, ax } => {
-            ("tap", json!({ "target": target, "long_ms": long, "double": double, "no_wait": no_wait, "expect": expect, "ax": ax }))
+            let mut args = json!({ "target": target, "long_ms": long, "double": double, "no_wait": no_wait, "ax": ax });
+            if let Some(selector) = expect {
+                args["expect"] = json!(selector);
+            }
+            ("tap", args)
         }
         Cmd::Swipe { direction, duration, drag } => match swipe_args(&direction, duration, drag) {
             Ok(v) => ("swipe", v),
@@ -451,10 +455,13 @@ async fn run(cli: Cli) -> i32 {
             "pinch",
             json!({ "direction": direction, "scale": scale, "rotate": rotate, "at": at, "duration_ms": duration }),
         ),
-        Cmd::Scroll { direction, until, max, ax_at } => (
-            "scroll",
-            json!({ "direction": direction, "until": until, "max": max, "ax_at": ax_at }),
-        ),
+        Cmd::Scroll { direction, until, max, ax_at } => {
+            let mut args = json!({ "direction": direction, "until": until, "max": max });
+            if let Some(selector) = ax_at {
+                args["ax_at"] = json!(selector);
+            }
+            ("scroll", args)
+        }
         Cmd::Type { text, clear, submit } => {
             ("type", json!({ "text": text, "clear": clear, "submit": submit }))
         }

@@ -1073,30 +1073,32 @@ impl Session {
             return None;
         }
         let screen = Screen::build(&dump, BuildOptions::default());
-        Some(
-            Fail::not_sent(
-                "unexpected_app",
-                format!(
-                    "another app came to the front: {}",
-                    screen
-                        .apps
-                        .iter()
-                        .filter_map(|a| a.name.clone())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            )
-            .hint(t(
-                "알림 배너를 눌렀거나 다른 앱이 열렸을 수 있습니다. 화면을 확인하세요. 집중 모드(방해금지)를 켜 두면 배너가 뜨지 않습니다.",
-                "A notification banner may have been tapped or another app opened. Check the screen. A Focus (Do Not Disturb) keeps banners away.",
-            ))
-            .with("screen_summary", screen.summary(6)),
+        Some(Self::unexpected_app_error(&screen))
+    }
+
+    pub(crate) fn unexpected_app_error(screen: &Screen) -> Fail {
+        Fail::not_sent(
+            "unexpected_app",
+            format!(
+                "another app came to the front: {}",
+                screen
+                    .apps
+                    .iter()
+                    .filter_map(|a| a.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         )
+        .hint(t(
+            "알림 배너를 눌렀거나 다른 앱이 열렸을 수 있습니다. 화면을 확인하세요. 집중 모드(방해금지)를 켜 두면 배너가 뜨지 않습니다.",
+            "A notification banner may have been tapped or another app opened. Check the screen. A Focus (Do Not Disturb) keeps banners away.",
+        ))
+        .with("screen_summary", screen.summary(6))
     }
 
     /// Run one step. Returns extra fields for the step's record and, for read
     /// steps, the value read.
-    async fn run_step(&mut self, kind: &str, body: &Value) -> Res<StepOutput> {
+    async fn run_step(&mut self, kind: &str, body: &Value, expected_pid: Option<i64>) -> Res<StepOutput> {
         fn no_value(f: Map<String, Value>) -> Res<StepOutput> {
             Ok((f, None))
         }
@@ -1154,7 +1156,7 @@ impl Session {
                     Some(m) if m.contains_key("selector") => m["selector"].clone(),
                     _ => body.clone(),
                 };
-                let r = Box::pin(self.cmd_tap(TapArgs {
+                let r = Box::pin(self.tap_in_app(TapArgs {
                     target,
                     long_ms: opt_u64(&options, "long_ms"),
                     double: options.get("double").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -1165,7 +1167,7 @@ impl Session {
                         Some(Value::Bool(enabled)) => *enabled,
                         Some(_) => return Err(Fail::invalid("ax must be a boolean")),
                     },
-                }))
+                }, expected_pid))
                 .await?;
                 let mut record = fields! {
                     "screen_changed": r.get("screen_changed").cloned().unwrap_or(Value::Null),
@@ -1295,7 +1297,7 @@ impl Session {
             let hint = step.get("hint").and_then(|v| v.as_str()).map(String::from);
             // Boxed: the step futures are large and would otherwise pile up on
             // the stack of whoever polls the run.
-            let result = Box::pin(self.run_step(kind, body)).await;
+            let result = Box::pin(self.run_step(kind, body, expected_pid)).await;
             let ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok((extra, value)) => {

@@ -84,6 +84,16 @@ pub struct FindArgs {
     pub all: bool,
 }
 
+// Serde normally maps both a missing option and an explicit null to None.
+// A null selector must never disable a check or select the touch path.
+fn provided_selector<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Err(serde::de::Error::custom("expected a selector, got null"));
+    }
+    Ok(Some(value))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TapArgs {
@@ -95,6 +105,7 @@ pub struct TapArgs {
     /// change and hold still.
     pub no_wait: bool,
     /// Require a selector on the screen returned after this tap.
+    #[serde(deserialize_with = "provided_selector")]
     pub expect: Option<Value>,
     pub ax: bool,
 }
@@ -225,6 +236,7 @@ pub struct ScrollArgs {
     pub direction: String,
     pub until: Option<Value>,
     pub max: Option<u32>,
+    #[serde(deserialize_with = "provided_selector")]
     pub ax_at: Option<Value>,
 }
 
@@ -801,10 +813,9 @@ impl Session {
         since: Instant,
         delay: Duration,
         careful: bool,
-        full: bool,
     ) -> Option<(u64, Screen)> {
         tokio::time::sleep(delay).await;
-        let mut latest = self.screen(Fresh::Force, full, BuildOptions::default()).await.ok()?;
+        let mut latest = self.screen(Fresh::Force, false, BuildOptions::default()).await.ok()?;
         let lately = since.checked_sub(UNASKED_MEMORY).unwrap_or(since);
         let chatty = self.ax.as_ref().is_some_and(|a| a.unasked_since(lately));
         if !careful && !chatty {
@@ -812,7 +823,7 @@ impl Session {
         }
         for _ in 0..2 {
             trace(|| "observe: reading again until two readings agree".into());
-            let Ok(next) = self.screen(Fresh::Force, full, BuildOptions::default()).await else {
+            let Ok(next) = self.screen(Fresh::Force, false, BuildOptions::default()).await else {
                 break;
             };
             let same = next.1.signature() == latest.1.signature();
@@ -825,7 +836,7 @@ impl Session {
     }
 
     pub(crate) async fn observe(&mut self, since: Instant, delay: Duration) -> Option<(u64, Screen)> {
-        self.observe_with(since, delay, false, false).await
+        self.observe_with(since, delay, false).await
     }
 
     /// Read the screen after an input until it has changed from `before` and
@@ -833,56 +844,56 @@ impl Session {
     /// sends no event when a screen comes up, so "came up" is two readings in
     /// a row that agree. A screen that does not change within `CHANGE_WAIT`,
     /// or keeps moving until `SETTLE_WAIT`, comes back as it is then.
-    /// With an expectation, wait for the selector instead of any change.
-    pub(crate) async fn observe_settled(
+    /// Explicit expectations own every read, including on chatty screens.
+    /// A failed follow-up yields only a diagnostic summary of the prior tree.
+    async fn observe_settled(
         &mut self,
         since: Instant,
         before: &[ElementSignature],
         expect: Option<&Selector>,
-    ) -> Option<(u64, Screen)> {
+    ) -> Result<Option<(u64, Screen)>, Value> {
         let full = expect.is_some_and(Selector::needs_identifier);
-        let first = self.observe_with(since, AFTER_TAP, false, full).await;
-        // Some transitions leave the post-tap request pending even after
-        // the read timeout. For an explicit check, replace only our own
-        // stalled observation once. Never repeat the gesture.
-        let mut latest = match first {
-            Some(reading) => reading,
-            None if expect.is_some() && self.ax.as_ref().and_then(|ax| ax.pending())
-                .is_some_and(|p| p.at >= since) && crate::ipc::check_client().is_ok() =>
+        let first = if expect.is_some() {
+            tokio::time::sleep(AFTER_TAP).await;
+            let mut read = self.screen(Fresh::Force, full, BuildOptions::default()).await;
+            // Replace only our own stalled first observation, never the input.
+            if read.is_err() && self.ax.as_ref().and_then(|ax| ax.pending())
+                .is_some_and(|p| p.at >= since) && crate::ipc::check_client().is_ok()
             {
                 self.retire_pending_ax();
-                self.screen(Fresh::Force, full, BuildOptions::default()).await.ok()?
+                read = self.screen(Fresh::Force, full, BuildOptions::default()).await;
             }
-            None => return None,
+            read.ok()
+        } else {
+            self.observe(since, AFTER_TAP).await
         };
-        // An unrelated change (e.g. an ad) must not end an explicit wait.
+        let Some(mut latest) = first else { return Ok(None) };
         let ready = |s: &Screen| match expect {
             Some(selector) => !selector.find_targets(s).is_empty(),
             None => s.signature() != before,
         };
-        let wait = if expect.is_some() { SETTLE_WAIT } else { CHANGE_WAIT };
-        while !ready(&latest.1) && since.elapsed() < wait {
-            trace(|| "observe: waiting for the tap result".into());
-            match self.screen(Fresh::Force, full, BuildOptions::default()).await {
-                Ok(next) => latest = next,
-                Err(_) => return Some(latest),
+        let mut settling = ready(&latest.1);
+        loop {
+            let limit = if settling || expect.is_some() { SETTLE_WAIT } else { CHANGE_WAIT };
+            if since.elapsed() >= limit {
+                break;
             }
-        }
-        if !ready(&latest.1) {
-            return Some(latest);
-        }
-        while since.elapsed() < SETTLE_WAIT {
+            trace(|| "observe: waiting for the tap result".into());
             let Ok(next) = self.screen(Fresh::Force, full, BuildOptions::default()).await else {
+                if expect.is_some() {
+                    return Err(latest.1.summary(12));
+                }
                 break;
             };
-            let same = next.1.signature() == latest.1.signature();
+            let settled = settling && next.1.signature() == latest.1.signature()
+                && (expect.is_none() || ready(&next.1));
             latest = next;
-            if same && (expect.is_none() || ready(&latest.1)) {
+            if settled {
                 break;
             }
-            trace(|| "observe: the screen is still moving; reading again".into());
+            settling |= ready(&latest.1);
         }
-        Some(latest)
+        Ok(Some(latest))
     }
 
     /// Read the screen and find where to tap for each target. Fails without
@@ -992,8 +1003,20 @@ impl Session {
     /// Address a freshly resolved object directly, without a coordinate,
     /// display stream, or fallback touch. The object and action must use
     /// the same subscription.
-    async fn perform_ax(&mut self, selector: &Selector, action: Action) -> Res<(Screen, Element)> {
+    async fn perform_ax(
+        &mut self,
+        selector: &Selector,
+        action: Action,
+        expected_pid: Option<i64>,
+    ) -> Res<(Screen, Element)> {
         let (_, screen) = self.screen(Fresh::Force, selector.needs_identifier(), BuildOptions::default()).await?;
+        // A launch guard checked before waiting for the target can be stale.
+        // Check the very same tree that supplies the action's object key.
+        if let Some(pid) = expected_pid
+            && screen.apps.first().map(|app| app.pid) != Some(pid)
+        {
+            return Err(Self::unexpected_app_error(&screen));
+        }
         let el = resolve_one(selector, &screen)?;
         let key = ax_action_key(&screen, el)?;
         let element = el.clone();
@@ -1004,6 +1027,10 @@ impl Session {
     }
 
     pub async fn cmd_tap(&mut self, args: TapArgs) -> Res {
+        self.tap_in_app(args, None).await
+    }
+
+    pub(crate) async fn tap_in_app(&mut self, args: TapArgs, expected_pid: Option<i64>) -> Res {
         if args.double && args.long_ms.is_some() {
             return Err(Fail::invalid("--double and --long cannot be combined"));
         }
@@ -1021,7 +1048,7 @@ impl Session {
             if args.long_ms.is_some() || args.double {
                 return Err(Fail::invalid("ax only supports a single press"));
             }
-            let (screen, element) = self.perform_ax(&sel, Action::Press).await?;
+            let (screen, element) = self.perform_ax(&sel, Action::Press, expected_pid).await?;
             (screen, Some(element), None, Instant::now())
         } else {
             let (screen, mut spots) = match self.locate_ready(std::slice::from_ref(&target)).await {
@@ -1040,10 +1067,14 @@ impl Session {
             (screen, element, Some(at), began)
         };
         let before = screen.signature();
-        let after = if args.no_wait {
-            self.observe(input_began, AFTER_TAP).await
+        let observation = if args.no_wait {
+            Ok(self.observe(input_began, AFTER_TAP).await)
         } else {
             self.observe_settled(input_began, &before, expect.as_ref()).await
+        };
+        let (after, interrupted) = match observation {
+            Ok(read) => (read, None),
+            Err(summary) => (None, Some(summary)),
         };
         let changed = after.as_ref().map(|(_, s)| s.signature() != before);
         let app_change = after.as_ref().and_then(|(_, s)| app_changed(&screen, s));
@@ -1067,7 +1098,10 @@ impl Session {
         if let Some(e) = &element {
             out.insert("element".into(), brief(e));
         }
-        if changed.is_none() {
+        if let Some(summary) = interrupted {
+            out.insert("last_observation".into(), summary);
+            out.insert("note".into(), json!("the final read failed after the tap"));
+        } else if changed.is_none() {
             out.insert(
                 "note".into(),
                 json!("the tap was sent but no reading came back to compare"),
@@ -1164,7 +1198,7 @@ impl Session {
                     .with("taps_sent", i));
             }
         }
-        let after = self.observe_with(input_began, AFTER_TAP, true, false).await;
+        let after = self.observe_with(input_began, AFTER_TAP, true).await;
         let changed = after.as_ref().map(|(_, s)| s.signature() != before);
         let app_change = after.as_ref().and_then(|(_, s)| app_changed(&screen, s));
         let mut out = fields! {
@@ -1381,6 +1415,10 @@ impl Session {
     }
 
     pub async fn cmd_scroll(&mut self, args: ScrollArgs) -> Res {
+        self.scroll_in_app(args, None).await
+    }
+
+    pub(crate) async fn scroll_in_app(&mut self, args: ScrollArgs, expected_pid: Option<i64>) -> Res {
         if args.direction != "up" && args.direction != "down" {
             return Err(Fail::invalid("direction must be up or down"));
         }
@@ -1390,7 +1428,7 @@ impl Session {
             }
             let selector = Selector::from_value(at).map_err(|e| Fail::invalid(e.to_string()))?;
             let action = if args.direction == "down" { Action::ScrollDownByPage } else { Action::ScrollUpByPage };
-            let (screen, element) = self.perform_ax(&selector, action).await?;
+            let (screen, element) = self.perform_ax(&selector, action, expected_pid).await?;
             let before = screen.signature();
             let after = self.observe(Instant::now(), AFTER_TAP).await;
             return Ok(fields! {
@@ -2096,6 +2134,18 @@ mod tap_tests {
         let fields = fields! { "screen_changed": false, "verified": true, "sent": true };
         let out = tap_result(fields, None, Some(&screen()), None, false).unwrap();
         assert_eq!(out["warning"]["code"], "screen_unchanged");
+    }
+
+    #[test]
+    fn only_omitted_selectors_disable_expect_or_ax_scroll() {
+        assert!(parse_args::<TapArgs>(&json!({"target":"Back"})).unwrap().expect.is_none());
+        assert!(parse_args::<ScrollArgs>(&json!({"direction":"up"})).unwrap().ax_at.is_none());
+        let tap = parse_args::<TapArgs>(&json!({"target":"Back","expect":null})).unwrap_err();
+        let scroll = parse_args::<ScrollArgs>(&json!({"direction":"down","ax_at":null})).unwrap_err();
+        for fail in [tap, scroll] {
+            assert_eq!(fail.code, "invalid_argument");
+            assert_eq!(fail.outcome, crate::reply::Outcome::NotSent);
+        }
     }
 
     #[test]

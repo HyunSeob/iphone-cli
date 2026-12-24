@@ -725,9 +725,113 @@ mod tests {
         assert_eq!(session.simulated_gestures.as_ref().unwrap().len(), 2);
     }
 
+    fn button_screen(label: &str) -> (Dump, ObjKey) {
+        use crate::ax::attrs;
+        let mut tree = phone_screen();
+        let app = tree.applications[0];
+        tree.elements.get_mut(&app).unwrap().is_application = true;
+        let key = ObjKey { pid: app.pid, object_id: 2 };
+        let mut button = tree.elements[&app].clone();
+        button.is_application = false;
+        button.attrs.insert(attrs::LABEL, Ka::Str(label.into()));
+        button.attrs.insert(attrs::TRAITS, Ka::UInt(1));
+        tree.elements.insert(key, button);
+        tree.order.push(key);
+        (tree, key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ax_input_checks_the_front_pid_of_the_target_read() {
+        use crate::actions::{ScrollArgs, TapArgs};
+        use serde_json::json;
+
+        for scroll in [false, true] {
+            let (mut ax, mut rx) = subscription();
+            let (notify, changed) = watch::channel(0);
+            ax.changed = changed;
+            let state = ax.state.clone();
+            let mut session = Session::new("test".into(), Default::default());
+            session.ax = Some(ax);
+            session.simulated_gestures = Some(Vec::new());
+            let phone = async {
+                assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+                let (tree, key) = button_screen("Back");
+                assert_eq!(key.pid, 1);
+                let at = state.lock().unwrap().asked_at.unwrap();
+                assert!(accept(&state, tree, at + ANSWER_AT_LEAST));
+                notify.send(1).unwrap();
+            };
+            let input = async {
+                let launched = Some(42);
+                if scroll {
+                    let args = ScrollArgs {
+                        direction: "down".into(), ax_at: Some(json!("Back")), ..Default::default()
+                    };
+                    Box::pin(session.scroll_in_app(args, launched)).await
+                } else {
+                    let args = TapArgs { target: json!("Back"), ax: true, ..Default::default() };
+                    Box::pin(session.tap_in_app(args, launched)).await
+                }
+            };
+            let (result, ()) = tokio::join!(input, phone);
+            let fail = result.unwrap_err();
+            assert_eq!(fail.code, "unexpected_app");
+            assert_eq!(fail.outcome, crate::reply::Outcome::NotSent);
+            assert!(rx.try_recv().is_err(), "no AX input should have been queued");
+            assert!(session.simulated_gestures.as_ref().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_confirmation_cannot_promote_a_transient_match() {
+        use crate::actions::TapArgs;
+        use serde_json::json;
+
+        for chatty in [false, true] {
+            let (mut ax, mut rx) = subscription();
+            let (notify, changed) = watch::channel(0);
+            ax.changed = changed;
+            let state = ax.state.clone();
+            let mut session = Session::new("test".into(), Default::default());
+            session.ax = Some(ax);
+            session.simulated_gestures = Some(Vec::new());
+            let phone = async {
+                for label in ["Back", "Home"] {
+                    assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+                    let (tree, _) = button_screen(label);
+                    let at = state.lock().unwrap().asked_at.unwrap();
+                    if chatty {
+                        state.lock().unwrap().unasked_at = Some(at);
+                    }
+                    assert!(accept(&state, tree, at + ANSWER_AT_LEAST));
+                    notify.send(1).unwrap();
+                    if label == "Back" {
+                        let Some(Cmd::Action(_, ack)) = rx.recv().await else { panic!() };
+                        ack.send(Some(true)).unwrap();
+                    }
+                }
+                // Let the follow-up read time out after one matching screen.
+                assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+            };
+            let tap = TapArgs {
+                target: json!("Back"), ax: true, expect: Some(json!("Home")), ..Default::default()
+            };
+            let (result, ()) = tokio::join!(Box::pin(session.cmd_tap(tap)), phone);
+            let fail = result.unwrap_err();
+            assert_eq!(fail.outcome, crate::reply::Outcome::Unknown);
+            assert_eq!(fail.code, "tap_expectation_unmet");
+            assert_eq!(fail.extra["expect_met"], false);
+            assert_eq!(fail.extra["ax_accepted"], true);
+            assert_eq!(fail.extra["verified"], false);
+            assert_eq!(fail.extra["last_observation"]["labels"], json!(["Home"]));
+            assert!(rx.try_recv().is_err());
+            assert!(session.simulated_gestures.as_ref().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ax_tap_never_falls_back_to_touch_on_rejection_or_disconnect() {
-        use crate::{actions::TapArgs, ax::attrs, ipc};
+        use crate::{actions::TapArgs, ipc};
 
         for disconnect in [false, true] {
             let (mut ax, mut rx) = subscription();
@@ -746,16 +850,7 @@ mod tests {
             };
             let phone = async {
                 assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
-                let mut tree = phone_screen();
-                let app = tree.applications[0];
-                tree.elements.get_mut(&app).unwrap().is_application = true;
-                let key = ObjKey { pid: app.pid, object_id: 2 };
-                let mut button = tree.elements[&app].clone();
-                button.is_application = false;
-                button.attrs.insert(attrs::LABEL, Ka::Str("Back".into()));
-                button.attrs.insert(attrs::TRAITS, Ka::UInt(1));
-                tree.elements.insert(key, button);
-                tree.order.push(key);
+                let (tree, key) = button_screen("Back");
                 let at = state.lock().unwrap().asked_at.unwrap();
                 assert!(accept(&state, tree, at + ANSWER_AT_LEAST));
                 notify.send(1).unwrap();

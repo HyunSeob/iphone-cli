@@ -488,6 +488,8 @@ pub struct RunState {
     pub expected_pid: Option<i64>,
     /// The call after which the run may not go on, and its result.
     pub unknown: Option<(String, Value)>,
+    /// An AX scroll attempts one action, so a not_sent result is definitive.
+    ax_scroll: bool,
     /// The action of the `record` call being made.
     record_action: Option<String>,
     /// The run started a recording it has not stopped; the run's end stops it.
@@ -497,6 +499,7 @@ pub struct RunState {
 impl RunState {
     /// Apply the run's rules to one call's arguments.
     pub fn prepare(&mut self, cmd: &str, args: Value) -> Res<Prepared> {
+        self.ax_scroll = cmd == "scroll" && args.get("ax_at").is_some();
         let Value::Object(mut map) = args else {
             return Err(Fail::invalid(format!("`{cmd}` takes an object of arguments")));
         };
@@ -522,7 +525,7 @@ impl RunState {
             || outcome == "unknown"
             || outcome == "done"
             // These may have scrolled before whatever went wrong.
-            || (MANY_INPUTS.contains(&cmd) && result["error"]["code"] != "invalid_argument");
+            || (MANY_INPUTS.contains(&cmd) && !self.ax_scroll && result["error"]["code"] != "invalid_argument");
         if INPUTS.contains(&cmd) && sent {
             self.inputs_sent += 1;
         }
@@ -687,6 +690,7 @@ impl PhoneHost<'_> {
             }
             return Box::pin(s.tap_sequence(list)).await;
         }
+        let tap: TapArgs = parse_args(&Value::Object(map))?;
         if let Target::Selector(sel) = parse_target(&target)? {
             if wait > 0 {
                 Box::pin(s.wait_for(&sel, Duration::from_millis(wait))).await?;
@@ -695,8 +699,7 @@ impl PhoneHost<'_> {
                 Box::pin(s.settle_target(&sel)).await?;
             }
         }
-        let tap: TapArgs = parse_args(&Value::Object(map))?;
-        Box::pin(s.cmd_tap(tap)).await
+        Box::pin(s.tap_in_app(tap, self.state.expected_pid)).await
     }
 
     async fn dispatch(&mut self, cmd: &str, args: Value) -> Res {
@@ -721,7 +724,7 @@ impl PhoneHost<'_> {
                 match cmd {
                     "swipe" => Box::pin(s.cmd_swipe(parse_args(&args)?)).await,
                     "pinch" => Box::pin(s.cmd_pinch(parse_args(&args)?)).await,
-                    "scroll" => Box::pin(s.cmd_scroll(parse_args(&args)?)).await,
+                    "scroll" => Box::pin(s.scroll_in_app(parse_args(&args)?, self.state.expected_pid)).await,
                     "type" => Box::pin(s.cmd_type(parse_args(&args)?)).await,
                     "key" => Box::pin(s.cmd_key(parse_args(&args)?)).await,
                     "button" => Box::pin(s.cmd_button(parse_args(&args)?)).await,
@@ -1178,6 +1181,38 @@ mod tests {
         assert_eq!(f.extra["reason"]["code"], "input_failed");
         assert_eq!(fake.asked.len(), 1, "the tap is not sent a second time");
         assert_eq!(kept.end, End::Stopped("unknown_outcome"));
+    }
+
+    #[tokio::test]
+    async fn null_selectors_fail_before_script_input() {
+        let mut session = Session::new("test".into(), Default::default());
+        session.simulated_gestures = Some(Vec::new());
+        for code in ["tap('Send', {expect: null})", "scroll('down', {ax_at: null})"] {
+            let fail = Box::pin(session.cmd_script(code, &Map::new())).await.unwrap_err();
+            assert_eq!(fail.outcome, Outcome::NotSent);
+            assert_eq!(fail.extra["reason"]["code"], "invalid_argument");
+            assert_eq!(fail.extra["inputs_sent"], 0);
+            assert!(session.simulated_gestures.as_ref().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn unsent_ax_scroll_does_not_count_as_partial_scrolling() {
+        for (code, sent, outcome) in [
+            ("scroll('down', {ax_at: 'missing'})", 0, Outcome::NotSent),
+            ("tap('Start'); scroll('down', {ax_at: 'missing'})", 1, Outcome::Unknown),
+            ("scroll('down', {until: 'missing'})", 1, Outcome::Unknown),
+        ] {
+            let mut fake = Fake::default();
+            fake.answers.insert("scroll".into(), json!({
+                "ok": false, "outcome": "not_sent",
+                "error": {"code": "not_found", "message": "element missing"},
+            }));
+            let (result, _) = go(&mut fake, code, json!({}), limits());
+            let fail = result.unwrap_err();
+            assert_eq!(fail.outcome, outcome, "{code}");
+            assert_eq!(fail.extra["inputs_sent"], sent, "{code}");
+        }
     }
 
     #[test]

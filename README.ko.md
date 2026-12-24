@@ -216,7 +216,7 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 
 탭의 `verified: true`는 화면을 다시 읽었다는 뜻입니다. 광고만 바뀌어도 `screen_changed: true`가 될 수 있습니다. 일반 탭은 접근성 트리가 그대로면 `screen_unchanged`, 누른 탭이 계속 선택되지 않은 상태면 `tab_not_selected`, 화면을 읽지 못하면 `tap_unreadable` 경고를 줍니다. `--no-wait`는 앞의 두 경고를 생략합니다. 경고만으로 입력 실패를 단정하거나 자동으로 재시도하지 마세요.
 
-특정 화면을 확인해야 한다면 `iph tap "일반" --expect "role=button label=정보"`처럼 목적지에서만 보이는 셀렉터를 지정하세요. 탭 후 마지막으로 읽은 화면에서 찾으면 `expect_met: true`입니다. 찾지 못하거나 읽지 못하면 `expect_met: false`, `outcome: "unknown"`, `tap_expectation_unmet`(종료 코드 2)으로 멈춥니다. 스크립트의 `tap("일반", {expect: "정보"})`, MCP의 `iph_tap`, batch의 `{"tap":{"selector":"일반","expect":"정보"}}`에서도 같습니다. 단일 탭 대상에만 쓸 수 있고 `--no-wait`와 함께 쓸 수 없습니다. 첫 화면 읽기가 응답 없이 대기 중이면 탭 후 검증을 위해 화면 읽기만 한 번 새로 요청할 수 있습니다.
+특정 화면을 확인해야 한다면 `iph tap "일반" --expect "role=button label=정보"`처럼 목적지에서만 보이는 셀렉터를 지정하세요. 탭 후 마지막으로 읽은 화면에서 찾으면 `expect_met: true`입니다. 찾지 못하거나 읽지 못하면 `expect_met: false`, `outcome: "unknown"`, `tap_expectation_unmet`(종료 코드 2)으로 멈춥니다. 스크립트의 `tap("일반", {expect: "정보"})`, MCP의 `iph_tap`, batch의 `{"tap":{"selector":"일반","expect":"정보"}}`에서도 같습니다. 단일 탭 대상에만 쓸 수 있고 `--no-wait`와 함께 쓸 수 없습니다. 탭 후 첫 화면 읽기가 응답 없이 대기 중이면 화면 읽기만 한 번 새로 요청할 수 있습니다. 이후 확인용 읽기가 실패하면 이전 화면에 대상이 있었어도 `unknown`으로 멈춥니다. 이때 `last_observation`은 직전 화면의 요약입니다.
 
 기본 터치로 이동하지 않는 화면에서는 `iph tap "role=button label=뒤로" --ax --expect "role=tab label=혜택"`처럼 접근성 Press를 직접 선택할 수 있습니다. 현재 앱 화면에서 활성화된 요소 하나만 지정하세요. 좌표, 길게 누르기, 두 번 누르기와 함께 쓸 수 없습니다. 스크립트와 MCP, batch의 단일 탭에는 `ax: true`를 지정합니다. 스크롤은 `iph scroll down --ax-at "일반"`처럼 보이는 요소를 기준으로 한 페이지씩 이동합니다. 스크립트와 MCP에서는 `ax_at`을 쓰고 `until`과 `max`는 생략하세요.
 
