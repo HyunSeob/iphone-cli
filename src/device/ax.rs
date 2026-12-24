@@ -25,7 +25,7 @@ use idevice::{
     dvt::{message::AuxValue, remote_server::RemoteServerClient},
     rsd::RsdHandshake,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ax::{
     archive::Ka,
@@ -83,6 +83,7 @@ pub struct AxState {
 enum Cmd {
     Subscribe,
     Ask(Vec<u8>),
+    Action(Vec<u8>, oneshot::Sender<Option<bool>>),
 }
 
 /// `IPH_TRACE=1` logs every request and dump with a millisecond clock, to the
@@ -143,6 +144,7 @@ impl AxSub {
         let task_state = state.clone();
         let task = tokio::spawn(async move {
             let mut ticks = 0u64;
+            let mut action_reply = None;
             loop {
                 tokio::select! {
                     cmd = cmd_rx.recv() => match cmd {
@@ -158,6 +160,18 @@ impl AxSub {
                                 .call_method(0, Some(ASK), Some(vec![AuxValue::Array(bytes)]), false)
                                 .await;
                             if sent.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Cmd::Action(bytes, reply)) => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            if action_reply.is_some() {
+                                break;
+                            }
+                            action_reply = Some(reply);
+                            if dtx.call_method(0, Some(ASK), Some(vec![AuxValue::Array(bytes)]), false).await.is_err() {
                                 break;
                             }
                         }
@@ -188,6 +202,12 @@ impl AxSub {
                             Ok((Ok(Payload::Dump(dump)), _)) => dump,
                             Ok((Ok(Payload::Notification(n)), _)) => {
                                 trace(|| format!("ax notification {n} bytes={size}"));
+                                continue;
+                            }
+                            Ok((Ok(Payload::ActionResult(accepted)), _)) => {
+                                if let Some(reply) = action_reply.take() {
+                                    let _ = reply.send(accepted);
+                                }
                                 continue;
                             }
                             Ok((Ok(Payload::Answer(a)), _)) => {
@@ -378,6 +398,32 @@ impl AxSub {
         }
     }
 
+    /// Consume the channel while waiting. If the future is cancelled or the
+    /// response is missing, a late reply must never confirm a later action.
+    pub(crate) async fn perform(
+        self,
+        key: ObjKey,
+        action: request::Action,
+    ) -> crate::reply::Res<Self> {
+        use crate::reply::Fail;
+        let (tx, rx) = oneshot::channel();
+        let bytes = request::action(key, action);
+        crate::ipc::check_client()?;
+        self.cmd.send(Cmd::Action(bytes, tx))
+            .map_err(|_| Fail::not_sent("ax_unavailable", "the accessibility connection closed before the action"))?;
+        let answer = crate::ipc::wait(tokio::time::timeout(Duration::from_secs(5), rx)).await?;
+        let failure = match answer {
+            Ok(Ok(Some(true))) => return Ok(self),
+            Ok(Ok(Some(false))) => Fail::unknown("ax_action_rejected", "the accessibility action returned an error or false")
+                .with("sent", true).with("ax_accepted", false),
+            _ => Fail::unknown("ax_action_unconfirmed", "no definitive response to the accessibility action"),
+        };
+        Err(failure.with("input_method", "ax").hint(crate::i18n::t(
+            "자동으로 다시 누르지 말고 화면에서 결과를 확인하세요.",
+            "Check the screen before taking another action. Do not automatically retry.",
+        )))
+    }
+
     pub fn seq(&self) -> u64 {
         self.state.lock().unwrap().seq
     }
@@ -565,6 +611,41 @@ mod tests {
         (ax, rx)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_confirmed_actions_keep_the_subscription() {
+        let key = ObjKey { pid: 7, object_id: 56 };
+        for accepted in [Some(true), Some(false), None] {
+            let (ax, mut rx) = subscription();
+            let run = tokio::spawn(ax.perform(key, request::Action::Press));
+            let Some(Cmd::Action(_, ack)) = rx.recv().await else { panic!() };
+            ack.send(accepted).unwrap();
+            let result = run.await.unwrap();
+            if accepted == Some(true) {
+                let ax = result.unwrap();
+                assert!(!rx.is_closed());
+                drop(ax);
+            } else {
+                let fail = result.err().unwrap();
+                assert_eq!(fail.outcome, crate::reply::Outcome::Unknown);
+                assert_eq!(fail.extra["input_method"], "ax");
+            }
+            assert!(rx.recv().await.is_none(), "the press must not be replayed");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_action_reply_cannot_confirm_a_later_press() {
+        let (ax, mut rx) = subscription();
+        let key = ObjKey { pid: 7, object_id: 56 };
+        let run = tokio::spawn(ax.perform(key, request::Action::Press));
+        let Some(Cmd::Action(_, ack)) = rx.recv().await else { panic!() };
+        let fail = run.await.unwrap().err().unwrap();
+        assert_eq!(fail.code, "ax_action_unconfirmed");
+        assert_eq!(fail.outcome, crate::reply::Outcome::Unknown);
+        assert!(ack.send(Some(true)).is_err());
+        assert!(rx.recv().await.is_none());
+    }
+
     fn dump(kind: DumpKind, empty: bool) -> Dump {
         let key = ObjKey { pid: 1, object_id: 1 };
         let keys: Vec<_> = (!empty).then_some(key).into_iter().collect();
@@ -607,6 +688,7 @@ mod tests {
         let scroll = ScrollArgs {
             direction: "down".into(),
             until: Some(serde_json::json!("missing")),
+            ax_at: None,
             max: Some(8),
         };
         let leave = async {
@@ -641,6 +723,63 @@ mod tests {
         assert!(!left);
         assert_eq!(result.unwrap()["scrolls"], 1);
         assert_eq!(session.simulated_gestures.as_ref().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ax_tap_never_falls_back_to_touch_on_rejection_or_disconnect() {
+        use crate::{actions::TapArgs, ax::attrs, ipc};
+
+        for disconnect in [false, true] {
+            let (mut ax, mut rx) = subscription();
+            let (notify, changed) = watch::channel(0);
+            ax.changed = changed;
+            let state = ax.state.clone();
+            let mut session = Session::new("test".into(), Default::default());
+            session.ax = Some(ax);
+            session.simulated_gestures = Some(Vec::new());
+            let (client, socket) = tokio::io::duplex(64);
+            let mut client = Some(client);
+            let args = TapArgs {
+                target: serde_json::json!("Back"),
+                ax: true,
+                ..Default::default()
+            };
+            let phone = async {
+                assert!(matches!(rx.recv().await, Some(Cmd::Subscribe)));
+                let mut tree = phone_screen();
+                let app = tree.applications[0];
+                tree.elements.get_mut(&app).unwrap().is_application = true;
+                let key = ObjKey { pid: app.pid, object_id: 2 };
+                let mut button = tree.elements[&app].clone();
+                button.is_application = false;
+                button.attrs.insert(attrs::LABEL, Ka::Str("Back".into()));
+                button.attrs.insert(attrs::TRAITS, Ka::UInt(1));
+                tree.elements.insert(key, button);
+                tree.order.push(key);
+                let at = state.lock().unwrap().asked_at.unwrap();
+                assert!(accept(&state, tree, at + ANSWER_AT_LEAST));
+                notify.send(1).unwrap();
+                let Some(Cmd::Action(bytes, mut ack)) = rx.recv().await else { panic!() };
+                assert_eq!(bytes, request::action(key, request::Action::Press));
+                if disconnect {
+                    drop(client.take());
+                    ack.closed().await;
+                } else {
+                    ack.send(Some(false)).unwrap();
+                }
+            };
+            let call = ipc::with_client(socket, Box::pin(session.cmd_tap(args)));
+            let ((result, left), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(call, phone)
+            }).await.unwrap();
+            assert_eq!(left, disconnect);
+            let fail = result.unwrap_err();
+            assert_eq!(fail.code, if disconnect { "client_disconnected" } else { "ax_action_rejected" });
+            assert_eq!(fail.outcome, crate::reply::Outcome::Unknown);
+            assert!(session.simulated_gestures.as_ref().unwrap().is_empty());
+            assert!(session.ax.is_none());
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -46,7 +46,7 @@ fn element_line(e: &Value) -> String {
     line
 }
 
-fn type_observation(v: &Value, out: &mut Vec<String>) {
+fn observation(v: &Value, out: &mut Vec<String>) {
     if v.get("value_changed").is_some() {
         let parts: Vec<String> = [
             "verified",
@@ -182,7 +182,7 @@ pub fn render(cmd: &str, v: &Value) -> String {
             let l: Vec<String> = labels.iter().map(s).collect();
             out.push(format!("  on screen: {}", l.join(" · ")));
         }
-        type_observation(v, &mut out);
+        observation(v, &mut out);
         out.push(format!("  {} ms", s(&v["elapsed_ms"])));
         return out.join("\n");
     }
@@ -299,13 +299,14 @@ pub fn render(cmd: &str, v: &Value) -> String {
             }
             for st in v["steps"].as_array().into_iter().flatten() {
                 out.push(format!(
-                    "✓ {:>2} {:<13} {:>5} ms",
+                    "{} {:>2} {:<13} {:>5} ms",
+                    if st["warning"].is_object() { "⚠" } else { "✓" },
                     s(&st["index"]),
                     s(&st["kind"]),
                     s(&st["elapsed_ms"])
                 ));
-                if st["kind"] == "type" {
-                    type_observation(st, &mut out);
+                if st["kind"] == "type" || st["kind"] == "tap" {
+                    observation(st, &mut out);
                 }
             }
             if let Some(o) = v["outputs"].as_object() {
@@ -319,8 +320,12 @@ pub fn render(cmd: &str, v: &Value) -> String {
             out.push(format!("{} ms", s(&v["elapsed_ms"])));
         }
         _ => {
-            let mut parts = vec!["✓".to_string()];
-            for key in ["screen_changed", "foreground", "found", "scrolls", "value", "clipboard_restored", "path", "state", "duration_s", "frames", "lost_packets", "stopped", "on", "focus", "set_by_iph"] {
+            let mut parts = if cmd == "tap" && v["sent"].is_boolean() && v["verified"].is_boolean() {
+                vec![format!("sent={} verified={}", v["sent"], v["verified"])]
+            } else {
+                vec!["✓".to_string()]
+            };
+            for key in ["input_method", "ax_accepted", "screen_changed", "expect_met", "foreground", "found", "scrolls", "value", "clipboard_restored", "path", "state", "duration_s", "frames", "lost_packets", "stopped", "on", "focus", "set_by_iph"] {
                 if v.get("value_changed").is_some() && matches!(key, "value" | "screen_changed") {
                     continue;
                 }
@@ -337,7 +342,7 @@ pub fn render(cmd: &str, v: &Value) -> String {
             out.push(parts.join("  "));
         }
     }
-    type_observation(v, &mut out);
+    observation(v, &mut out);
     out.join("\n")
 }
 
@@ -345,6 +350,21 @@ pub fn render(cmd: &str, v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tap_readback_does_not_claim_success() {
+        let tap = json!({
+            "ok": true, "kind": "tap", "sent": true, "verified": true, "screen_changed": true,
+            "warning": {"code": "tab_not_selected", "message": "still unselected"},
+        });
+        let text = render("tap", &tap);
+        assert!(!text.contains('✓'));
+        assert!(text.contains("sent=true verified=true"));
+        assert!(text.contains("tab_not_selected"));
+        let batch = render("batch", &json!({"ok": true, "steps": [tap]}));
+        assert!(batch.contains("tab_not_selected"));
+        assert!(!batch.contains('✓'));
+    }
 
     #[test]
     fn type_warnings_and_unknown_observations_are_visible() {

@@ -149,10 +149,10 @@ Every command prints JSON; add `--human` for people. The device is chosen by `--
 | `iph setup` / `iph doctor` | Preparation and checks |
 | `iph read [--app] [--all] [--full] [--raw] [--max-age ms] [--request-id ID] [--reask]` | Elements on screen. `--all` includes off-screen ones, `--full` adds identifiers (about 0.5 s more), `--raw` attaches every numbered attribute, `--app` keeps the app in front and what hangs under it, web view content from its web process included. When the app in front shows nothing but itself, it reads again for up to 3 s, then adds a `no_elements` warning |
 | `iph find <selector>` | Elements matching a selector |
-| `iph tap <selector \| x,y> [--long ms] [--double] [--no-wait]` | Tap the middle of an element, or a point. It waits for the screen to change and hold still and returns that screen (`elements`, as `iph read` gives them), so no read has to follow. `--no-wait` reads once right after the tap and returns no elements |
+| `iph tap <selector \| x,y> [--long ms] [--double] [--no-wait] [--expect selector] [--ax]` | Tap the middle of an element, or a point. It waits for the screen to change and hold still and returns that screen (`elements`, as `iph read` gives them), so no read has to follow. `--no-wait` reads once right after the tap and returns no elements |
 | `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | Swipe. `--drag` slows to a stop before lifting, so nothing coasts |
 | `iph pinch [in\|out] [--scale F] [--rotate DEG] [--at selector \| x,y] [--duration ms]` | Two fingers. `out` spreads them (zoom in, scale 2), `in` pinches them (zoom out, scale 0.5); `--scale` takes 0.25 to 4, `--rotate` degrees (clockwise is positive). They meet in the middle of the screen or at `--at`. `screen_changed: false` is a fair answer on a screen that does not zoom |
-| `iph scroll <up\|down> [--until selector] [--max N]` | One step, or until an element shows |
+| `iph scroll <up\|down> [--until selector] [--max N] [--ax-at selector]` | One step, or until an element shows |
 | `iph type <text> [--clear] [--submit]` | Paste text into the field that has the keyboard (any language, emoji). The clipboard is put back and the field's value checked |
 | `iph key <key>` | `return`, `esc`, `tab`, `cmd+a` … |
 | `iph button <home\|lock\|volume_up\|volume_down>` | Hardware buttons |
@@ -210,6 +210,14 @@ A pending read returns `ok: true` and CLI exit code 3 so that shell chains stop 
 If a caller kills `iph` on timeout and gets no result, treat the outcome as `unknown`. Input already sent cannot be undone. Do not resend it. Run `iph read` to check the screen after any action in progress and its cleanup finish.
 
 The phone does not acknowledge touch reports. So results separate `sent` from `verified` (the screen was read again afterwards), and taps, typing and scrolls report `screen_changed`. When another app came to the front, `app_changed: true` is added.
+
+For taps, `verified: true` means the screen was read again. An ad alone can trigger `screen_changed: true`. A single tap warns if the accessibility tree stayed the same (`screen_unchanged`), the tapped tab remains unselected (`tab_not_selected`), or the screen could not be read (`tap_unreadable`). `--no-wait` skips the first two warnings. Check the result before taking another action. Never automatically retry a tap based on a warning.
+
+To check navigation, choose a selector unique to the destination, for example `iph tap "General" --expect "role=button label=About"`. A match on the final reading returns `expect_met: true`. An absent match or missing reading stops the command with `expect_met: false`, `outcome: "unknown"`, and `tap_expectation_unmet` (exit 2). The same option works in scripts (`tap("General", {expect: "About"})`), MCP (`iph_tap`), and batch (`{"tap":{"selector":"General","expect":"About"}}`). Use a single target and omit `--no-wait`. If the first post-tap read stalls, the explicit check can issue one fresh read without repeating the tap.
+
+For controls that do not respond to touch, choose accessibility Press explicitly, e.g. `iph tap "role=button label=Back" --ax --expect "role=header label=Home"`. Select one visible, enabled element of the foreground app. Coordinates, long presses and double taps are unsupported. Use `ax: true` in scripts, MCP and single-target batch taps. To scroll one page from a visible element, use `iph scroll down --ax-at "General"` (`ax_at` in scripts and MCP). Omit `until` and `max`.
+
+`ax_accepted: true` means the device accepted the action. Verify navigation with a selector unique to the destination. A rejected or unconfirmed action stops with `unknown`. The command never repeats the action or sends a fallback touch.
 
 For `type`, `ok: true` / `outcome: "done"` means the command completed, and `sent: true` means the input keys were sent. **`verified: true` keeps its meaning of reading the field's value afterwards; it does not prove the intended text was entered.** Apps can format, mask, correct or clear pasted text, so no exact match with the requested text is required.
 
@@ -336,9 +344,9 @@ iph scripts                            # list saved scripts
 | Function | What it does |
 |---|---|
 | `read(opts)` · `find(selector, opts)` · `apps()` | Same arguments and result as the command of that name |
-| `tap(target, {long_ms, double, timeout_ms, settle})` | For a selector: waits up to 5 s for it to appear and taps once it has been in the same place on two readings in a row (a screen that has just come up may still shift its rows). `settle: false` turns that off |
+| `tap(target, {ax, expect, long_ms, double, timeout_ms, settle})` | For a selector: waits up to 5 s for it to appear and taps once it has been in the same place on two readings in a row (a screen that has just come up may still shift its rows). `settle: false` turns that off |
 | `tap([a, b, …])` | Tap several targets in a row on the screen as it is, without reading in between (keypads) |
-| `swipe(direction \| {from, to}, {duration_ms, drag})` · `scroll(direction, {until, max})` | Swipe, scroll |
+| `swipe(direction \| {from, to}, {duration_ms, drag})` · `scroll(direction, {until, max, ax_at})` | Swipe, scroll |
 | `pinch(direction \| {scale, rotate, at}, {duration_ms})` | Pinch, spread or turn two fingers (as `iph pinch`) |
 | `type(text, {clear, submit})` · `key(name)` · `button(name)` | Type, key, button |
 | `launch(app, {restart, arguments, environment})` | Launch and check it is in front. `restart` quits it first so it starts on its first screen. `arguments` (array of strings) and `environment` (object of strings) go to the new process and imply `restart` |
@@ -369,7 +377,7 @@ Examples: [`settings-version`](scripts/settings-version.js), [`calculator-multip
 |---|---|
 | `launch: <app>` or `{app, restart, arguments, environment}` | Launch and check it is in front |
 | `wait_for: <selector>` or `{selector, timeout_ms}` | Until the element appears (8 s by default) |
-| `tap: <selector>` or `{selector, long_ms, double, timeout_ms}` · `tap: [selector, …]` | Tap, tap several in a row |
+| `tap: <selector>` or `{selector, ax, expect, long_ms, double, timeout_ms}` · `tap: [selector, …]` | Tap, tap several in a row |
 | `type: <text>` or `{text, clear, submit}` · `swipe: <direction>` or `{from, to, duration_ms, drag}` | Type, swipe |
 | `pinch: <in\|out>` or `{direction, scale, rotate, at, duration_ms}` | Pinch, spread or turn two fingers |
 | `scroll_until: <selector>` or `{selector, direction, max}` | Scroll until it shows |

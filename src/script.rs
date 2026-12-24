@@ -682,6 +682,9 @@ impl PhoneHost<'_> {
         let settle = map.remove("settle").and_then(|v| v.as_bool()).unwrap_or(true);
         let target = map.get("target").cloned().unwrap_or(Value::Null);
         if let Some(list) = target.as_array() {
+            if map.contains_key("expect") || map.contains_key("ax") {
+                return Err(Fail::invalid("expect and ax require a single tap target"));
+            }
             return Box::pin(s.tap_sequence(list)).await;
         }
         if let Target::Selector(sel) = parse_target(&target)? {
@@ -1174,6 +1177,26 @@ mod tests {
         assert_eq!(f.outcome, Outcome::Unknown);
         assert_eq!(f.extra["reason"]["code"], "input_failed");
         assert_eq!(fake.asked.len(), 1, "the tap is not sent a second time");
+        assert_eq!(kept.end, End::Stopped("unknown_outcome"));
+    }
+
+    #[test]
+    fn unmet_tap_expectation_retains_the_observation_and_stops_input() {
+        let mut fake = Fake::default();
+        fake.answers.insert("tap".into(), json!({
+            "ok": false, "outcome": "unknown", "sent": true, "verified": true,
+            "screen_changed": true, "expect_met": false,
+            "error": {"code": "tap_expectation_unmet", "message": "destination missing"},
+        }));
+        let code = "try { tap('Back', {ax: true, expect: 'Home'}) } catch (e) {} tap('Next')";
+        let (res, kept) = go(&mut fake, code, json!({}), limits());
+        let fail = res.unwrap_err();
+        assert_eq!(fake.asked.len(), 1);
+        assert_eq!(fake.asked[0].1["ax"], true);
+        assert_eq!(fake.asked[0].1["expect"], "Home");
+        assert_eq!(fail.outcome, Outcome::Unknown);
+        assert_eq!(fail.extra["reason"]["code"], "tap_expectation_unmet");
+        assert_eq!(fail.extra["expect_met"], false);
         assert_eq!(kept.end, End::Stopped("unknown_outcome"));
     }
 

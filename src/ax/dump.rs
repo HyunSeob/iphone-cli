@@ -70,6 +70,9 @@ pub enum Payload {
     Notification(i64),
     /// The answer to one translator request (`request::attribute`).
     Answer(Answer),
+    /// Action replies carry no target or sequence number. Only the one
+    /// outstanding action on the same subscription may consume this.
+    ActionResult(Option<bool>),
 }
 
 /// One attribute of one element, as the phone answered a request for it.
@@ -108,7 +111,22 @@ fn unwrap_layers(bytes: &[u8]) -> Result<Ka> {
 
 impl Payload {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let root = unwrap_layers(bytes)?;
+        Self::from_root(unwrap_layers(bytes)?)
+    }
+
+    fn from_root(root: Ka) -> Result<Self> {
+        if root.get("associatedRequestType").and_then(Ka::as_u64) == Some(super::request::ACTION_REQUEST) {
+            let accepted = match root.get("error").and_then(Ka::as_i64) {
+                Some(0) => match root.get("resultData").and_then(Ka::as_u64) {
+                    Some(1) => Some(true),
+                    Some(0) => Some(false),
+                    _ => None,
+                },
+                Some(_) => Some(false),
+                None => None,
+            };
+            return Ok(Payload::ActionResult(accepted));
+        }
         let result = root
             .get("resultData")
             .ok_or_else(|| anyhow!("payload is not a translator response"))?;
@@ -132,6 +150,7 @@ impl Dump {
         match Payload::parse(bytes)? {
             Payload::Dump(d) => Ok(d),
             Payload::Notification(n) => bail!("payload is notification {n}, not a tree dump"),
+            Payload::ActionResult(_) => bail!("payload is an action result, not a tree dump"),
             Payload::Answer(_) => bail!("payload is a translator answer, not a tree dump"),
         }
     }
@@ -221,5 +240,29 @@ impl Dump {
     pub fn same_elements(&self, other: &Dump) -> bool {
         self.elements.len() == other.elements.len()
             && self.elements.keys().all(|k| other.elements.contains_key(k))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_successful_action_reply_confirms_input() {
+        let reply = |kind, error, data| Payload::from_root(Ka::Obj {
+            class: "AXPTranslatorResponse".into(),
+            fields: vec![
+                ("associatedRequestType".into(), Ka::Int(kind)),
+                ("error".into(), error),
+                ("resultData".into(), data),
+            ],
+        }).unwrap();
+        use Payload::ActionResult;
+        assert!(matches!(reply(7, Ka::Int(0), Ka::Bool(true)), ActionResult(Some(true))));
+        assert!(matches!(reply(7, Ka::Int(0), Ka::Bool(false)), ActionResult(Some(false))));
+        assert!(matches!(reply(7, Ka::Int(9), Ka::Bool(true)), ActionResult(Some(false))));
+        assert!(matches!(reply(7, Ka::Null, Ka::Bool(true)), ActionResult(None)));
+        assert!(matches!(reply(7, Ka::Int(0), Ka::Int(2)), ActionResult(None)));
+        assert!(matches!(reply(2, Ka::Int(0), Ka::Bool(true)), Payload::Answer(_)));
     }
 }

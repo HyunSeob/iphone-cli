@@ -799,6 +799,7 @@ impl Session {
             direction: direction.to_string(),
             until: None,
             max: None,
+            ax_at: None,
         }))
         .await?;
         Ok(r.get("screen_changed").and_then(|v| v.as_bool()).unwrap_or(false))
@@ -1158,12 +1159,24 @@ impl Session {
                     long_ms: opt_u64(&options, "long_ms"),
                     double: options.get("double").and_then(|v| v.as_bool()).unwrap_or(false),
                     no_wait: options.get("no_wait").and_then(|v| v.as_bool()).unwrap_or(false),
+                    expect: options.get("expect").cloned(),
+                    ax: match options.get("ax") {
+                        None => false,
+                        Some(Value::Bool(enabled)) => *enabled,
+                        Some(_) => return Err(Fail::invalid("ax must be a boolean")),
+                    },
                 }))
                 .await?;
-                no_value(fields! {
+                let mut record = fields! {
                     "screen_changed": r.get("screen_changed").cloned().unwrap_or(Value::Null),
                     "element": r.get("element").cloned().unwrap_or(Value::Null),
-                })
+                };
+                for key in ["sent", "verified", "warning", "expect_met", "input_method", "ax_accepted"] {
+                    if let Some(value) = r.get(key) {
+                        record.insert(key.into(), value.clone());
+                    }
+                }
+                no_value(record)
             }
             "type" => {
                 let args: TypeArgs = match body {
@@ -1202,6 +1215,7 @@ impl Session {
                         .unwrap_or("down")
                         .to_string(),
                     until: Some(until),
+                    ax_at: options.get("ax_at").cloned(),
                     max: opt_u64(&options, "max").map(|n| n as u32),
                 }))
                 .await?;

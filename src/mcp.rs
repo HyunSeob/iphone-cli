@@ -20,7 +20,7 @@ pinch(direction | {scale, rotate, at}, opts), scroll(direction, {until, max}), t
 readField({selector, take, regex}) → text, readList({row, columns, group, stop_below, max_scrolls}) → {rows, scrolls, ended}, sleep(ms), log(…), output(key, value). \
 syslog(\"start\" | \"read\" | \"stop\" | \"status\", {app, process, pid, level, after, grep, max}) captures the phone's log as iph_syslog does and returns what it returns; a script cannot write a file. \
 record(\"start\" | \"stop\" | \"status\", {display}) records the screen as iph_record does; a script cannot choose the file. \
-tap(target) waits up to 5 s for a selector to appear and hold still; tap([a, b, c]) presses a keypad without re-reading. \
+tap(selector, {ax: true}) uses accessibility Press. scroll(direction, {ax_at: selector}) scrolls one page via accessibility. tap(target, {expect: selector}) checks the resulting screen and stops on an unmet expectation. tap(target) waits up to 5 s for a selector to appear and hold still; tap([a, b, c]) presses a keypad without re-reading. \
 A call that fails throws an Error with .code, .outcome, .hint and .result (the full result object); uncaught, it ends the script and the result says which call and line. \
 After a call whose outcome is \"unknown\" the script is stopped and cannot go on. \
 For type(), verified means read back, not text matched; inspect value_changed and warning, never automatically retype. submit withholds Return with unknown / type_not_verified when the effect is uncertain. \
@@ -80,12 +80,14 @@ fn tools() -> Vec<Value> {
         tool(
             "iph_tap",
             "Tap an element (selector) or a point (\"x,y\" in points). Waits for the screen to change and hold still, \
-             then returns it (`elements`, as iph_read does) and whether it changed. \
+             then returns it (`elements`, as iph_read does). verified means read back. Even screen_changed=true may be unrelated. Check warning and the resulting screen. \
              Never retry a tap whose outcome is \"unknown\".",
             json!({
                 "target": { "description": format!("A selector, or \"x,y\". {SELECTOR_DOC}"), "type": ["string", "object"] },
                 "long_ms": { "type": "integer", "description": "Hold this long instead of a short tap." },
                 "double": { "type": "boolean" },
+                "ax": { "type": "boolean", "description": "Use accessibility Press on a single selector. No coordinates, long press, double tap or fallback. Never repeat a prior tap automatically." },
+                "expect": { "type": ["string", "object"], "description": "Require a selector on the resulting screen. If unconfirmed, returns unknown. Incompatible with no_wait." },
                 "no_wait": { "type": "boolean", "description": "Read the screen once right after the tap instead of waiting for it to settle; the result then has no elements." },
             }),
             &["target"],
@@ -121,6 +123,7 @@ fn tools() -> Vec<Value> {
             "Scroll the content. \"down\" shows what is further down. With `until`, keeps scrolling until that element is on screen.",
             json!({
                 "direction": { "type": "string", "enum": ["up", "down"] },
+                "ax_at": { "type": ["string", "object"], "description": "Scroll one page via accessibility on this visible element. Omit until and max." },
                 "until": selector,
                 "max": { "type": "integer", "description": "Most scrolls to try (default 10)." },
             }),
@@ -381,7 +384,7 @@ async fn handle(udid: &str, only: &[String], msg: &Value) -> Option<Value> {
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "iph", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "Operate a real iPhone through its accessibility tree. Read the screen with iph_read, act with iph_tap / iph_type / iph_scroll, \
-                                     and check `screen_changed` in each result. For typing also check value_changed and warning: verified only means read back. Never automatically retype on a warning. For a known sequence prefer one iph_script (or a saved one with iph_run): one call instead of one per step. \
+                                     and check the resulting elements and warning. For taps, use expect to require a specific result. For typing also check value_changed and warning: verified only means read back. Never automatically retype on a warning. For a known sequence prefer one iph_script (or a saved one with iph_run): one call instead of one per step. \
                                      Outcome \"unknown\" means input may have gone out: read the screen, never resend.",
                 }),
             )
