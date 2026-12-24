@@ -1,6 +1,5 @@
-//! One question to the phone's accessibility translator: "what is attribute N
-//! of this element?". Sent with `processDataFromHost:`, answered within tens of
-//! milliseconds, without the 0.75 s the phone waits before a whole-screen dump.
+//! Attribute queries and element actions sent to the accessibility translator
+//! with `processDataFromHost:`.
 //!
 //! The archive is the one the Mac's own `AXPHostCacheManager` writes for an
 //! `AXPTranslatorRequest` (macOS 27, captured 2026-11-12), wrapped in an
@@ -41,11 +40,30 @@ fn archive(objects: Vec<Value>) -> Vec<u8> {
 
 /// The bytes to send as the one argument of `processDataFromHost:`.
 pub fn attribute(key: ObjKey, attribute: i64) -> Vec<u8> {
+    request(key, ATTRIBUTE_REQUEST, attribute, 0)
+}
+
+/// Observed from AXPMacPlatformElement on macOS 27. These are translator
+/// actions, not the platform-specific AXAudit action numbers.
+pub(crate) const ACTION_REQUEST: u64 = 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Press = 5,
+    ScrollDownByPage = 6,
+    ScrollUpByPage = 12,
+}
+
+pub(crate) fn action(key: ObjKey, action: Action) -> Vec<u8> {
+    request(key, ACTION_REQUEST, 0, action as u64)
+}
+
+fn request(key: ObjKey, kind: u64, attribute: i64, action: u64) -> Vec<u8> {
     let null = Value::String("$null".into());
     let mut req = Dictionary::new();
-    req.insert("requestType".into(), Value::Integer(ATTRIBUTE_REQUEST.into()));
+    req.insert("requestType".into(), Value::Integer(kind.into()));
     req.insert("attributeType".into(), Value::Integer(attribute.into()));
-    req.insert("actionType".into(), Value::Integer(0.into()));
+    req.insert("actionType".into(), Value::Integer(action.into()));
     req.insert("clientType".into(), Value::Integer(0.into()));
     req.insert("translation".into(), Value::Uid(Uid::new(2)));
     req.insert("parameters".into(), Value::Uid(Uid::new(0)));
@@ -80,6 +98,24 @@ pub fn attribute(key: ObjKey, attribute: i64) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::ax::archive::{self, Ka};
+
+    #[test]
+    fn action_requests_address_the_exact_object() {
+        let key = ObjKey { pid: 17, object_id: u64::MAX - 1 };
+        for (action_type, code) in [
+            (Action::Press, 5),
+            (Action::ScrollDownByPage, 6),
+            (Action::ScrollUpByPage, 12),
+        ] {
+            let Ka::Data(inner) = archive::decode(&action(key, action_type)).unwrap() else { panic!() };
+            let req = archive::decode(&inner).unwrap();
+            assert_eq!(req.class(), Some("AXPTranslatorRequest"));
+            assert_eq!(req.get("requestType").and_then(Ka::as_u64), Some(7));
+            assert_eq!(req.get("actionType").and_then(Ka::as_u64), Some(code));
+            assert_eq!(req.get("attributeType").and_then(Ka::as_u64), Some(0));
+            assert_eq!(req.get("translation").and_then(ObjKey::from_ka), Some(key));
+        }
+    }
 
     #[test]
     fn decodes_back_to_the_request() {

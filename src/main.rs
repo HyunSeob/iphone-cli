@@ -98,6 +98,12 @@ enum Cmd {
         /// Read the screen once right after the tap instead of waiting for it to settle.
         #[arg(long)]
         no_wait: bool,
+        /// Require this selector on the resulting screen. If absent, stop with outcome unknown.
+        #[arg(long, conflicts_with = "no_wait")]
+        expect: Option<String>,
+        /// Use the element's accessibility Press action. Selectors only, no touch fallback.
+        #[arg(long, conflicts_with_all = ["double", "long"])]
+        ax: bool,
     },
     /// Swipe: up, down, left, right, or x1,y1,x2,y2.
     Swipe {
@@ -133,6 +139,9 @@ enum Cmd {
         until: Option<String>,
         #[arg(long)]
         max: Option<u32>,
+        /// Scroll one page using the accessibility action of a visible element.
+        #[arg(long, conflicts_with_all = ["until", "max"])]
+        ax_at: Option<String>,
     },
     /// Type text into the focused field (pasted, so any language works).
     Type {
@@ -427,8 +436,12 @@ async fn run(cli: Cli) -> i32 {
                 "request_id": request_id, "reask": reask }),
         ),
         Cmd::Find { selector, all } => ("find", json!({ "selector": selector, "all": all })),
-        Cmd::Tap { target, long, double, no_wait } => {
-            ("tap", json!({ "target": target, "long_ms": long, "double": double, "no_wait": no_wait }))
+        Cmd::Tap { target, long, double, no_wait, expect, ax } => {
+            let mut args = json!({ "target": target, "long_ms": long, "double": double, "no_wait": no_wait, "ax": ax });
+            if let Some(selector) = expect {
+                args["expect"] = json!(selector);
+            }
+            ("tap", args)
         }
         Cmd::Swipe { direction, duration, drag } => match swipe_args(&direction, duration, drag) {
             Ok(v) => ("swipe", v),
@@ -442,10 +455,13 @@ async fn run(cli: Cli) -> i32 {
             "pinch",
             json!({ "direction": direction, "scale": scale, "rotate": rotate, "at": at, "duration_ms": duration }),
         ),
-        Cmd::Scroll { direction, until, max } => (
-            "scroll",
-            json!({ "direction": direction, "until": until, "max": max }),
-        ),
+        Cmd::Scroll { direction, until, max, ax_at } => {
+            let mut args = json!({ "direction": direction, "until": until, "max": max });
+            if let Some(selector) = ax_at {
+                args["ax_at"] = json!(selector);
+            }
+            ("scroll", args)
+        }
         Cmd::Type { text, clear, submit } => {
             ("type", json!({ "text": text, "clear": clear, "submit": submit }))
         }
@@ -575,6 +591,20 @@ mod tests {
         let v = launch_args("a", false, &strings(&["TZ=UTC", "TOKEN=a=b", "EMPTY="]), &strings(&["-k", "v"])).unwrap();
         assert_eq!(v["environment"], json!({"TZ": "UTC", "TOKEN": "a=b", "EMPTY": ""}));
         assert_eq!(v["arguments"], json!(["-k", "v"]));
+    }
+
+    #[test]
+    fn accessibility_options_select_one_input_method() {
+        use clap::Parser;
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("iph").chain(args.iter().copied()));
+        let tap = parse(&["tap", "Back", "--ax", "--expect", "Home"]).unwrap();
+        assert!(matches!(tap.command, Cmd::Tap { ax: true, expect: Some(s), .. } if s == "Home"));
+        let scroll = parse(&["scroll", "up", "--ax-at", "Row"]).unwrap();
+        assert!(matches!(scroll.command, Cmd::Scroll { ax_at: Some(s), .. } if s == "Row"));
+        assert!(parse(&["tap", "Back", "--ax", "--long", "100"]).is_err());
+        assert!(parse(&["tap", "Back", "--ax", "--double"]).is_err());
+        assert!(parse(&["tap", "Back", "--no-wait", "--expect", "Home"]).is_err());
+        assert!(parse(&["scroll", "down", "--ax-at", "Row", "--until", "End"]).is_err());
     }
 
     #[test]

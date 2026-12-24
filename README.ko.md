@@ -152,10 +152,10 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 | `iph setup` / `iph doctor` | 준비 · 점검 |
 | `iph read [--app] [--all] [--full] [--raw] [--max-age ms] [--request-id ID] [--reask]` | 화면 요소 목록. `--all` 화면 밖 포함, `--full` 식별자 포함(약 0.5초 더), `--raw` 번호 붙은 속성 전부, `--app` 앞에 뜬 앱과 그 아래 요소만(별도 웹 프로세스가 그리는 웹뷰 내용 포함). 앞에 뜬 앱이 앱 요소 하나만 보여 주면 최대 3초 동안 다시 읽고, 그래도 비면 `no_elements` 경고를 붙입니다 |
 | `iph find <셀렉터>` | 셀렉터에 맞는 요소 |
-| `iph tap <셀렉터 \| x,y> [--long ms] [--double] [--no-wait]` | 요소 가운데(또는 좌표) 탭. 화면이 바뀌고 멈출 때까지 기다린 뒤 그 화면(`elements`, `iph read`와 같은 형식)을 결과에 담아 주므로 다시 읽지 않아도 됩니다. `--no-wait`는 탭 직후 한 번만 읽고 `elements`를 주지 않습니다 |
+| `iph tap <셀렉터 \| x,y> [--long ms] [--double] [--no-wait] [--expect 셀렉터] [--ax]` | 요소 가운데(또는 좌표) 탭. 화면이 바뀌고 멈출 때까지 기다린 뒤 그 화면(`elements`, `iph read`와 같은 형식)을 결과에 담아 주므로 다시 읽지 않아도 됩니다. `--no-wait`는 탭 직후 한 번만 읽고 `elements`를 주지 않습니다 |
 | `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | 밀기. `--drag`는 멈춘 뒤 손을 떼서 관성 없이 옮깁니다 |
 | `iph pinch [in\|out] [--scale F] [--rotate 각도] [--at 셀렉터 \| x,y] [--duration ms]` | 두 손가락 제스처. `out`은 벌려서(배율 2, 확대) `in`은 오므려서(배율 0.5, 축소) 움직이고, `--scale`은 0.25~4, `--rotate`는 도(°) 단위로 시계 방향이 양수입니다. 손가락은 화면 가운데나 `--at`에서 만납니다. 확대되지 않는 화면에서는 `screen_changed: false`가 정상입니다 |
-| `iph scroll <up\|down> [--until 셀렉터] [--max N]` | 한 칸 스크롤, 또는 요소가 보일 때까지 |
+| `iph scroll <up\|down> [--until 셀렉터] [--max N] [--ax-at 셀렉터]` | 한 칸 스크롤, 또는 요소가 보일 때까지 |
 | `iph type <글> [--clear] [--submit]` | 키보드가 올라온 칸에 붙여넣기로 입력 (한글 · 이모지 가능). 클립보드는 되돌리고, 칸의 값을 확인합니다 |
 | `iph key <키>` | `return`, `esc`, `tab`, `cmd+a` … |
 | `iph button <home\|lock\|volume_up\|volume_down>` | 하드웨어 버튼 |
@@ -213,6 +213,14 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 호출한 쪽이 제한 시간 때문에 `iph`를 종료해 결과를 받지 못했다면 `unknown`으로 다루세요. 이미 보낸 입력은 되돌릴 수 없습니다. 입력을 다시 보내지 말고 `iph read`로 화면을 확인하세요. 읽기는 진행 중인 동작과 정리가 끝날 때까지 기다립니다.
 
 터치 신호는 폰이 받았다고 답하지 않습니다. 그래서 `sent`(보냄)와 `verified`(보낸 뒤 화면을 다시 읽음)를 나누고, 탭 · 입력 · 스크롤 뒤에는 화면을 다시 읽어 `screen_changed`를 넣습니다. 다른 앱이 앞으로 나왔으면 `app_changed: true`가 붙습니다.
+
+탭의 `verified: true`는 화면을 다시 읽었다는 뜻입니다. 광고만 바뀌어도 `screen_changed: true`가 될 수 있습니다. 일반 탭은 접근성 트리가 그대로면 `screen_unchanged`, 누른 탭이 계속 선택되지 않은 상태면 `tab_not_selected`, 화면을 읽지 못하면 `tap_unreadable` 경고를 줍니다. `--no-wait`는 앞의 두 경고를 생략합니다. 경고만으로 입력 실패를 단정하거나 자동으로 재시도하지 마세요.
+
+특정 화면을 확인해야 한다면 `iph tap "일반" --expect "role=button label=정보"`처럼 목적지에서만 보이는 셀렉터를 지정하세요. 탭 후 마지막으로 읽은 화면에서 찾으면 `expect_met: true`입니다. 찾지 못하거나 읽지 못하면 `expect_met: false`, `outcome: "unknown"`, `tap_expectation_unmet`(종료 코드 2)으로 멈춥니다. 스크립트의 `tap("일반", {expect: "정보"})`, MCP의 `iph_tap`, batch의 `{"tap":{"selector":"일반","expect":"정보"}}`에서도 같습니다. 단일 탭 대상에만 쓸 수 있고 `--no-wait`와 함께 쓸 수 없습니다. 탭 후 첫 화면 읽기가 응답 없이 대기 중이면 화면 읽기만 한 번 새로 요청할 수 있습니다. 이후 확인용 읽기가 실패하면 이전 화면에 대상이 있었어도 `unknown`으로 멈춥니다. 이때 `last_observation`은 직전 화면의 요약입니다.
+
+기본 터치로 이동하지 않는 화면에서는 `iph tap "role=button label=뒤로" --ax --expect "role=tab label=혜택"`처럼 접근성 Press를 직접 선택할 수 있습니다. 현재 앱 화면에서 활성화된 요소 하나만 지정하세요. 좌표, 길게 누르기, 두 번 누르기와 함께 쓸 수 없습니다. 스크립트와 MCP, batch의 단일 탭에는 `ax: true`를 지정합니다. 스크롤은 `iph scroll down --ax-at "일반"`처럼 보이는 요소를 기준으로 한 페이지씩 이동합니다. 스크립트와 MCP에서는 `ax_at`을 쓰고 `until`과 `max`는 생략하세요.
+
+`ax_accepted: true`는 기기가 접근성 동작을 수락했다는 뜻입니다. 이동 여부는 목적지에서만 보이는 요소로 확인하세요. 앱이 동작을 지원하지 않거나 응답이 불확실하면 `unknown`으로 멈춥니다. 자동으로 터치를 추가하거나 동작을 반복하지 않습니다.
 
 `type`의 `ok: true` · `outcome: "done"`은 명령을 끝까지 실행했다는 뜻이고, `sent: true`는 입력 키를 보냈다는 뜻입니다. **`verified: true`는 기존처럼 입력 후 칸의 값을 다시 읽었다는 뜻이며, 원하는 글이 입력되었다는 보장은 아닙니다.** 앱이 붙여넣은 글을 서식 · 가림 · 자동 고침 · 자동 지우기로 바꿀 수 있어 요청 문자열과의 완전 일치를 요구하지 않습니다.
 
@@ -339,9 +347,9 @@ iph scripts                            # 저장된 스크립트 목록
 | 함수 | 내용 |
 |---|---|
 | `read(opts)` · `find(selector, opts)` · `apps()` | 같은 이름의 명령과 인자 · 결과가 같습니다 |
-| `tap(target, {long_ms, double, timeout_ms, settle})` | 셀렉터면 나타날 때까지 최대 5초 기다리고, 두 번 연속 같은 자리에 있을 때 누릅니다 (막 뜬 화면은 줄이 밀릴 수 있습니다). 끄려면 `settle: false` |
+| `tap(target, {ax, expect, long_ms, double, timeout_ms, settle})` | 셀렉터면 나타날 때까지 최대 5초 기다리고, 두 번 연속 같은 자리에 있을 때 누릅니다 (막 뜬 화면은 줄이 밀릴 수 있습니다). 끄려면 `settle: false` |
 | `tap([a, b, …])` | 지금 화면에서 여러 개를 이어서 탭. 중간에 다시 읽지 않습니다 (키패드용) |
-| `swipe(방향 \| {from, to}, {duration_ms, drag})` · `scroll(방향, {until, max})` | 밀기 · 스크롤 |
+| `swipe(방향 \| {from, to}, {duration_ms, drag})` · `scroll(방향, {until, max, ax_at})` | 밀기 · 스크롤 |
 | `pinch(방향 \| {scale, rotate, at}, {duration_ms})` | 두 손가락으로 오므리기 · 벌리기 · 돌리기 (`iph pinch`와 같음) |
 | `type(글, {clear, submit})` · `key(이름)` · `button(이름)` | 입력 · 키 · 버튼 |
 | `launch(앱, {restart, arguments, environment})` | 실행하고 앞에 나왔는지 확인. `restart`는 껐다 켜서 첫 화면에서 시작. `arguments`(글자 배열)와 `environment`(글자 값 객체)는 새 프로세스에 넘기며 `restart`를 함께 켭니다 |
@@ -372,7 +380,7 @@ iph scripts                            # 저장된 스크립트 목록
 |---|---|
 | `launch: <앱>` 또는 `{app, restart, arguments, environment}` | 실행하고 앞에 나왔는지 확인 |
 | `wait_for: <셀렉터>` 또는 `{selector, timeout_ms}` | 요소가 나올 때까지 (기본 8초) |
-| `tap: <셀렉터>` 또는 `{selector, long_ms, double, timeout_ms}` · `tap: [셀렉터, …]` | 탭 · 이어서 탭 |
+| `tap: <셀렉터>` 또는 `{selector, ax, expect, long_ms, double, timeout_ms}` · `tap: [셀렉터, …]` | 탭 · 이어서 탭 |
 | `type: <글>` 또는 `{text, clear, submit}` · `swipe: <방향>` 또는 `{from, to, duration_ms, drag}` | 입력 · 밀기 |
 | `pinch: <in\|out>` 또는 `{direction, scale, rotate, at, duration_ms}` | 두 손가락으로 오므리기 · 벌리기 · 돌리기 |
 | `scroll_until: <셀렉터>` 또는 `{selector, direction, max}` | 보일 때까지 스크롤 |
