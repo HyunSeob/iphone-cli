@@ -702,14 +702,20 @@ impl InputSession {
     /// in [`reports_sent`](Self::reports_sent). The plan's contacts are
     /// normalized on `on`.
     pub async fn multitouch(&mut self, on: &Canvas, plan: &multitouch::Plan) -> Result<()> {
+        let first_at = plan.frames.first().map(|f| f.at).unwrap_or(Duration::ZERO);
+        if first_at > Duration::ZERO {
+            before_press()?;
+            tokio::time::sleep(first_at).await;
+        }
+        self.gap().await;
+        before_press()?;
         let target = self.aim(Some(on)).await?;
         let placed = target.place_plan(on, plan);
         let plan = placed.as_ref().unwrap_or(plan);
-        self.gap().await;
         crate::device::ax::trace(|| format!("multitouch {} frames, {} fingers", plan.frames.len(), plan.max_fingers));
         self.held_target = target.clone();
         let (hid, reports) = (&mut self.hid, &mut self.reports);
-        let played = multitouch::play(plan, &mut self.held_contacts, async |contacts: &[TouchscreenContact]| -> Result<()> {
+        let played = multitouch::play_from(plan, first_at, &mut self.held_contacts, async |contacts: &[TouchscreenContact]| -> Result<()> {
             touch(hid, &target, Report::Multi(contacts))
                 .await
                 .map_err(|e| anyhow!("multitouch: {e:?}"))?;

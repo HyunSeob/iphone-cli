@@ -67,8 +67,8 @@ pub fn plan(spec: &Spec) -> Result<Pinch, String> {
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
         return Err("the screen has no size".into());
     }
-    let room = (cx.min(w - cx) - MARGIN, cy.min(h - cy) - MARGIN);
-    if !(room.0 > 0.0 && room.1 > 0.0) {
+    let (left, right, top, bottom) = (cx - MARGIN, w - cx - MARGIN, cy - MARGIN, h - cy - MARGIN);
+    if !(left > 0.0 && right > 0.0 && top > 0.0 && bottom > 0.0) {
         return Err(format!(
             "{cx},{cy} is too close to the edge of the {w}x{h} screen; the fingers need {MARGIN} pt of room"
         ));
@@ -95,10 +95,12 @@ pub fn plan(spec: &Spec) -> Result<Pinch, String> {
         for k in 0..fingers {
             let (ox, oy) = offset(from, to, eased(i), k);
             if ox.abs() > f64::EPSILON {
-                fit = fit.min(room.0 / ox.abs());
+                let room = if ox > 0.0 { right } else { left };
+                fit = fit.min(room / ox.abs());
             }
             if oy.abs() > f64::EPSILON {
-                fit = fit.min(room.1 / oy.abs());
+                let room = if oy > 0.0 { bottom } else { top };
+                fit = fit.min(room / oy.abs());
             }
         }
     }
@@ -416,5 +418,29 @@ mod tests {
         }
         // Diameter 60 pt at the tight end, but the pentagon's sides are under 40.
         assert!(plan(&Spec { fingers: 5, ..spec(4.0, 0.0) }).is_err());
+    }
+
+    #[test]
+    fn odd_finger_pinch_uses_directional_room_near_edges() {
+        // At x=60 on a 402-wide screen, room left is 36 pt, room right is 318 pt.
+        // A 3-finger triangle extends only r/2 to the left, so r up to 72 pt fits cleanly.
+        let p = plan(&Spec { fingers: 3, center: (60.0, 437.0), ..spec(2.0, 0.0) }).unwrap();
+        assert!(p.span.0 >= MIN_SPAN);
+        for f in &p.motion.frames {
+            for c in &f.contacts {
+                let (x, y) = point(c);
+                assert!(x >= MARGIN - 0.05 && x <= SCREEN.0 - MARGIN + 0.05, "x {x}");
+                assert!(y >= MARGIN - 0.05 && y <= SCREEN.1 - MARGIN + 0.05, "y {y}");
+            }
+        }
+        // Rotating a 5-finger pinch near an edge also stays inside margins on every frame.
+        let p = plan(&Spec { fingers: 5, center: (110.0, 437.0), ..spec(1.5, 45.0) }).unwrap();
+        for f in &p.motion.frames {
+            for c in &f.contacts {
+                let (x, y) = point(c);
+                assert!(x >= MARGIN - 0.05 && x <= SCREEN.0 - MARGIN + 0.05, "x {x}");
+                assert!(y >= MARGIN - 0.05 && y <= SCREEN.1 - MARGIN + 0.05, "y {y}");
+            }
+        }
     }
 }

@@ -79,8 +79,9 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "iph_tap",
-            "Tap an element or point with 1–5 fingers centered on it. Waits for the screen to change and hold still, \
-             then returns it (`elements`, as iph_read does). verified means read back. Even screen_changed=true may be unrelated. Check warning and the resulting screen. \
+            "Tap an element or point with 1–5 fingers centered on it. Single targets wait for the screen to change and hold still, \
+             then return it (`elements`, as iph_read does; `no_wait` reads once and omits `elements`). An array target taps sequentially without settling and returns the tapped target summaries in `elements` (ignoring `no_wait`). \
+             verified means read back. Even screen_changed=true may be unrelated. Check warning and the resulting screen. \
              Never retry a tap whose outcome is \"unknown\".",
             json!({
                 "target": { "description": format!("A selector, x,y string, or {{x,y}}. An array taps targets sequentially with the given finger count. {SELECTOR_DOC}"), "type": ["string", "object", "array"], "items": {"type":["string","object"]}, "minItems": 1 },

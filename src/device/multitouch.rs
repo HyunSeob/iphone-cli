@@ -334,15 +334,37 @@ fn schedule(screen: Point, strokes: Vec<Stroke>, limit: Duration) -> Result<Plan
 
 /// Keep even a possibly delivered press available to close() during an
 /// interrupted send. A release only clears its contact after write success.
+#[cfg(test)]
 pub(super) async fn play(
     plan: &Plan,
+    held: &mut Vec<TouchscreenContact>,
+    send: impl AsyncFnMut(&[TouchscreenContact]) -> Result<()>,
+) -> Result<()> {
+    play_from(plan, Duration::ZERO, held, send).await
+}
+
+/// Like [`play`], starting the frame clock at `offset` (used when the caller
+/// already waited until the first frame before aiming the display).
+pub(super) async fn play_from(
+    plan: &Plan,
+    offset: Duration,
     held: &mut Vec<TouchscreenContact>,
     mut send: impl AsyncFnMut(&[TouchscreenContact]) -> Result<()>,
 ) -> Result<()> {
     let start = tokio::time::Instant::now();
+    let mut last_lifted: [Option<tokio::time::Instant>; MAX as usize] = [None; MAX as usize];
     let mut result = Ok(());
     for frame in &plan.frames {
-        tokio::time::sleep_until(start + frame.at).await;
+        let mut due = start + frame.at.saturating_sub(offset);
+        for c in &frame.contacts {
+            if c.touching
+                && !held.iter().any(|h| h.identity == c.identity)
+                && let Some(lifted_at) = last_lifted[c.identity as usize]
+            {
+                due = due.max(lifted_at + REUSE_GAP);
+            }
+        }
+        tokio::time::sleep_until(due).await;
         if frame.contacts.iter().any(|c| c.touching && !held.iter().any(|h| h.identity == c.identity))
             && let Err(e) = before_press()
         {
@@ -356,6 +378,12 @@ pub(super) async fn play(
         if let Err(e) = send(&frame.contacts).await {
             result = Err(e);
             break;
+        }
+        let sent_at = tokio::time::Instant::now();
+        for c in &frame.contacts {
+            if !c.touching {
+                last_lifted[c.identity as usize] = Some(sent_at);
+            }
         }
         held.clone_from(&frame.contacts);
         held.retain(|c| c.touching);
@@ -630,5 +658,43 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(held, p.frames[0].contacts);
         assert_eq!(lifted(&held), p.frames[1].contacts);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reuse_cooldown_is_enforced_after_a_stalled_send() {
+        let mut strokes: Vec<_> = (0..5).map(|i| stroke(&[(0, 40.0 + i as f64 * 60.0)])).collect();
+        strokes.extend((0..5).map(|i| stroke(&[(66, 40.0 + i as f64 * 60.0)])));
+        let p = plan(SCREEN, strokes).unwrap();
+        let mut held = Vec::new();
+        let mut times = Vec::new();
+        let start = Instant::now();
+        play(&p, &mut held, async |_: &[TouchscreenContact]| {
+            if times.is_empty() {
+                tokio::time::sleep(ms(70)).await;
+            }
+            times.push(start.elapsed());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Frame 0 stalled 70 ms, so frame 1 (lift, planned at 50 ms) fires at 70 ms.
+        // Frame 2 (reuse, planned at 66 ms) must still wait REUSE_GAP (16 ms) after frame 1.
+        assert_eq!(times.len(), 4);
+        assert!(times[2] >= times[1] + REUSE_GAP, "{times:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn play_from_starts_immediately_and_preserves_relative_frame_spacing() {
+        let p = plan(SCREEN, vec![stroke(&[(500, 100.0)])]).unwrap();
+        let mut held = Vec::new();
+        let mut times = Vec::new();
+        let start = Instant::now();
+        play_from(&p, ms(500), &mut held, async |_: &[TouchscreenContact]| {
+            times.push(start.elapsed());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(times, [Duration::ZERO, ms(50)]);
     }
 }
