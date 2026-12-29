@@ -16,11 +16,11 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 const SCRIPT_DOC: &str = "Run JavaScript that drives the phone, in one call: loops, conditions and several steps without a round trip each. \
 The commands are functions that return what the tool of the same name returns: read(opts), find(selector), tap(target, opts), swipe(direction | {from, to}, opts), \
-pinch(direction | {scale, rotate, at}, opts), scroll(direction, {until, max}), type(text, {clear, submit}), key(name), button(name), launch(app, {restart, arguments, environment}), apps(). Also waitFor(selector, {timeout_ms}), \
+pinch(direction | {scale, rotate, at}, opts), multitouch(strokes | {touches: strokes}), scroll(direction, {until, max}), type(text, {clear, submit}), key(name), button(name), launch(app, {restart, arguments, environment}), apps(). Also waitFor(selector, {timeout_ms}), \
 readField({selector, take, regex}) → text, readList({row, columns, group, stop_below, max_scrolls}) → {rows, scrolls, ended}, sleep(ms), log(…), output(key, value). \
 syslog(\"start\" | \"read\" | \"stop\" | \"status\", {app, process, pid, level, after, grep, max}) captures the phone's log as iph_syslog does and returns what it returns; a script cannot write a file. \
 record(\"start\" | \"stop\" | \"status\", {display}) records the screen as iph_record does; a script cannot choose the file. \
-tap(selector, {ax: true}) uses accessibility Press. scroll(direction, {ax_at: selector}) scrolls one page via accessibility. tap(target, {expect: selector}) checks the resulting screen and stops on an unmet expectation. tap(target) waits up to 5 s for a selector to appear and hold still; tap([a, b, c]) presses a keypad without re-reading. \
+tap(selector, {ax: true}) uses accessibility Press. scroll(direction, {ax_at: selector}) scrolls one page via accessibility. tap(target, {expect: selector}) checks the resulting screen and stops on an unmet expectation. tap(target) waits up to 5 s for a selector to appear and hold still; tap([a, b, c]) stays sequential. Use {fingers: N} for tap/swipe (1–5) and pinch (2–5). For independent paths use multitouch([{points: [{at, ms}], drag}]) as in iph_multitouch. \
 A call that fails throws an Error with .code, .outcome, .hint and .result (the full result object); uncaught, it ends the script and the result says which call and line. \
 After a call whose outcome is \"unknown\" the script is stopped and cannot go on. \
 For type(), verified means read back, not text matched; inspect value_changed and warning, never automatically retype. submit withholds Return with unknown / type_not_verified when the effect is uncertain. \
@@ -29,7 +29,7 @@ No files, network or timers; Date, JSON, RegExp, Map and the rest of the languag
 const SELECTOR_DOC: &str = "Selector: a plain string is an exact label (the name part of a \"name, value\" row also counts). \
 Or combine terms: label=\"exact\", label~=\"contains\", label/regex/, role=button, id=<identifier or element id>, \
 value~=…, within=\"<selector>\", index=N. An object works too: {label, label_contains, label_regex, value, \
-value_contains, role, id, id_contains, id_regex, within, index}. For tap, pinch.at, and scroll.until, index counts distinct targets from 0 \
+value_contains, role, id, id_contains, id_regex, within, index}. For tap, pinch.at, multitouch points and scroll.until, index counts distinct targets from 0 \
 in ambiguous_selector candidate order. Batch assert, waitFor, readField, and readList rows and groups also count targets. \
 Find, within containers, readList.columns, and readList.until count individual elements. Use id to tap a specific find result.";
 
@@ -79,11 +79,13 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "iph_tap",
-            "Tap an element (selector) or a point (\"x,y\" in points). Waits for the screen to change and hold still, \
-             then returns it (`elements`, as iph_read does). verified means read back. Even screen_changed=true may be unrelated. Check warning and the resulting screen. \
+            "Tap an element or point with 1–5 fingers centered on it. Single targets wait for the screen to change and hold still, \
+             then return it (`elements`, as iph_read does; `no_wait` reads once and omits `elements`). An array target taps sequentially without settling and returns the tapped target summaries in `elements` (ignoring `no_wait`). \
+             verified means read back. Even screen_changed=true may be unrelated. Check warning and the resulting screen. \
              Never retry a tap whose outcome is \"unknown\".",
             json!({
-                "target": { "description": format!("A selector, or \"x,y\". {SELECTOR_DOC}"), "type": ["string", "object"] },
+                "target": { "description": format!("A selector, x,y string, or {{x,y}}. An array taps targets sequentially with the given finger count. {SELECTOR_DOC}"), "type": ["string", "object", "array"], "items": {"type":["string","object"]}, "minItems": 1 },
+                "fingers": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1, "description": "Simultaneous fingers. ax requires 1." },
                 "long_ms": { "type": "integer", "description": "Hold this long instead of a short tap." },
                 "double": { "type": "boolean" },
                 "ax": { "type": "boolean", "description": "Use accessibility Press on a single selector. No coordinates, long press, double tap or fallback. Never repeat a prior tap automatically." },
@@ -94,9 +96,10 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "iph_swipe",
-            "Swipe the finger up, down, left or right across the middle of the screen, or between two points.",
+            "Swipe 1–5 fingers in parallel up, down, left or right across the middle of the screen, or between two points.",
             json!({
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                "fingers": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
                 "from": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
                 "to": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
                 "duration_ms": { "type": "integer" },
@@ -106,17 +109,40 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "iph_pinch",
-            "Two fingers on the screen: pinch in or out to zoom, turn to rotate (a map, an image, a web page). Give a direction, or a scale and/or a rotation. \
+            "With 2–5 evenly spaced fingers, pinch in or out to zoom, turn to rotate (a map, an image, a web page). Give a direction, or a scale and/or a rotation. \
              The fingers meet in the middle of the screen, or at `at`. `screen_changed: false` is a fair answer on a screen that does not zoom. \
              Never retry one whose outcome is \"unknown\".",
             json!({
                 "direction": { "type": "string", "enum": ["in", "out"], "description": "in = scale 0.5, out = scale 2. Not together with scale." },
+                "fingers": { "type": "integer", "minimum": 2, "maximum": 5, "default": 2 },
                 "scale": { "type": "number", "minimum": 0.25, "maximum": 4, "description": "End distance between the fingers over the start distance: above 1 spreads them (zoom in), below 1 pinches (zoom out)." },
                 "rotate": { "type": "number", "minimum": -180, "maximum": 180, "description": "Degrees, positive clockwise." },
                 "at": { "description": format!("Where the fingers meet: a selector, or \"x,y\" in points. Default: the middle of the screen. {SELECTOR_DOC}"), "type": ["string", "object"] },
                 "duration_ms": { "type": "integer", "description": "How long the fingers move (default 500, 100..10000)." },
             }),
             &[],
+        ),
+        tool(
+            "iph_multitouch",
+            "Use fingers on iph_tap, iph_swipe or iph_pinch for symmetric or parallel gestures. Use this for independent positions or timing. \
+             Resolve all points on one screen. Up to 5 simultaneous contacts including lifts, 10000 ms total including rest. \
+             One point taps for 50 ms. More points move linearly until the last timestamp. Repeat a position to hold. Never retry an unknown outcome.",
+            json!({
+                "touches": { "type": "array", "minItems": 1, "items": {
+                    "type": "object", "required": ["points"], "additionalProperties": false,
+                    "properties": {
+                        "drag": { "type": "boolean", "default": false, "description": "Ease the last moving segment and rest 120 ms before lifting." },
+                        "points": { "type": "array", "minItems": 1, "items": {
+                            "type": "object", "required": ["at"], "additionalProperties": false,
+                            "properties": {
+                                "at": { "type": ["string", "object"], "description": "Selector, x,y string or {x,y} in points." },
+                                "ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Absolute milliseconds from gesture start. First defaults to 0, then required and non-decreasing. Last must exceed first for a path." }
+                            }
+                        }}
+                    }
+                }}
+            }),
+            &["touches"],
         ),
         tool(
             "iph_scroll",
@@ -226,6 +252,7 @@ fn tools() -> Vec<Value> {
             "iph_batch",
             "Run several steps in one call, stopping at the first failure. Each step is a one-key object: \
              {\"launch\": \"…\"}, {\"wait_for\": selector}, {\"tap\": selector}, {\"type\": {\"text\": \"…\"}}, {\"swipe\": \"up\"}, {\"pinch\": \"out\"}, \
+             {\"multitouch\": [{\"points\": [{\"at\": \"100,200\"}]}]} or wrap the array in touches. Tap (with selector or target), swipe and pinch options accept fingers. \
              {\"scroll_until\": selector}, {\"read_field\": {\"name\", \"selector\", \"take\"}}, {\"read_list\": {\"name\", \"row\", \"columns\"}}, \
              {\"assert\": selector}, {\"button\": \"home\"}, {\"key\": \"return\"}, {\"sleep\": ms}.",
             json!({ "steps": { "type": "array", "items": { "type": "object" } } }),
@@ -278,7 +305,7 @@ async fn call(udid: &str, name: &str, args: Value) -> Value {
             Ok(request) => client::request(udid, "script", request).await,
             Err(f) => envelope(Err(f), started),
         },
-        "iph_read" | "iph_find" | "iph_tap" | "iph_swipe" | "iph_pinch" | "iph_scroll" | "iph_type" | "iph_key"
+        "iph_read" | "iph_find" | "iph_tap" | "iph_swipe" | "iph_pinch" | "iph_multitouch" | "iph_scroll" | "iph_type" | "iph_key"
         | "iph_button" | "iph_launch" | "iph_apps" | "iph_screenshot" | "iph_batch" | "iph_doctor"
         | "iph_dnd" | "iph_syslog" | "iph_record" => {
             let cmd = name.trim_start_matches("iph_");
@@ -506,7 +533,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         for expected in [
-            "iph_read", "iph_find", "iph_tap", "iph_swipe", "iph_pinch", "iph_scroll", "iph_type", "iph_button",
+            "iph_read", "iph_find", "iph_tap", "iph_swipe", "iph_pinch", "iph_multitouch", "iph_scroll", "iph_type", "iph_button",
             "iph_launch", "iph_batch", "iph_script", "iph_run", "iph_scripts", "iph_doctor", "iph_connect",
             "iph_screenshot", "iph_record",
         ] {
@@ -524,7 +551,7 @@ mod tests {
         let props = tool["inputSchema"]["properties"].as_object().unwrap();
         let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, ["at", "direction", "duration_ms", "rotate", "scale"]);
+        assert_eq!(keys, ["at", "direction", "duration_ms", "fingers", "rotate", "scale"]);
         assert_eq!(props["direction"]["enum"], json!(["in", "out"]));
         assert!(tool["inputSchema"].get("required").is_none_or(|r| r.as_array().is_some_and(|r| r.is_empty())));
         for args in [
@@ -604,5 +631,35 @@ mod tests {
         // A tool that is not on offer cannot be called either.
         let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"iph_tap","arguments":{"target":"x"}}});
         assert_eq!(handle("X", &only, &call).await.unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn multitouch_schema_is_flat_and_matches_strict_arguments() {
+        let list = tools();
+        let schema = |name: &str| &list.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        for (tool, min) in [("iph_tap", 1), ("iph_swipe", 1), ("iph_pinch", 2)] {
+            let f = &schema(tool)["properties"]["fingers"];
+            assert_eq!(f["minimum"], min);
+            assert_eq!(f["default"], min);
+            assert_eq!(f["maximum"], 5);
+        }
+        let s = schema("iph_multitouch");
+        let stroke = &s["properties"]["touches"]["items"];
+        let point = &stroke["properties"]["points"]["items"];
+        for (schema, key) in [(s, "touches"), (stroke, "points"), (point, "at")] {
+            assert_eq!(schema["required"], json!([key]));
+            assert_eq!(schema["additionalProperties"], false);
+        }
+        assert_eq!(point["properties"]["ms"]["maximum"], 10000);
+        assert_eq!(stroke["properties"]["drag"]["default"], false);
+        assert!(!s.to_string().contains("oneOf") && !s.to_string().contains("anyOf"));
+        for bad in [
+            json!({"touches":[],"extra":0}),
+            json!({"touches":[{"points":[],"extra":0}]}),
+            json!({"touches":[{"points":[{"at":"A","extra":0}]}]}),
+            json!({"touches":[{"points":[{"ms":0}]}]}),
+        ] {
+            assert!(serde_json::from_value::<crate::actions::MultitouchArgs>(bad).is_err());
+        }
     }
 }

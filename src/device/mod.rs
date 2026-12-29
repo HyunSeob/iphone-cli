@@ -6,6 +6,7 @@ pub mod conn;
 pub mod display;
 pub mod input;
 pub mod media;
+pub mod multitouch;
 pub mod pinch;
 pub(crate) mod remote;
 pub(crate) mod remote_endpoint;

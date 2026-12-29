@@ -2,7 +2,7 @@
 //! as `waitFor`, `readField` and `readList`.
 //!
 //! A step is a one-key map. Kinds: `launch`, `wait_for`, `tap`, `type`,
-//! `swipe`, `pinch`, `scroll_until`, `read_field`, `read_list`, `assert`, `button`,
+//! `swipe`, `pinch`, `multitouch`, `scroll_until`, `read_field`, `read_list`, `assert`, `button`,
 //! `key`, `sleep`. Any step may add `when: "a == b"` (run the
 //! step only then) and `hint: "…"` (what to tell the person if it fails). A
 //! step that fails stops the run; nothing is guessed.
@@ -35,6 +35,7 @@ const KINDS: &[&str] = &[
     "type",
     "swipe",
     "pinch",
+    "multitouch",
     "scroll_until",
     "read_field",
     "read_list",
@@ -788,6 +789,7 @@ impl Session {
             Some(crate::device::display::Space::Screen),
             duration,
             crate::device::input::Motion::Place,
+            1,
         ))
         .await?;
         Ok(changed)
@@ -1137,38 +1139,30 @@ impl Session {
                 })?;
                 no_value(fields! { "element": brief(&el) })
             }
-            "tap" if body.is_array() => {
-                let r = Box::pin(self.tap_sequence(body.as_array().unwrap())).await?;
-                no_value(fields! {
-                    "screen_changed": r.get("screen_changed").cloned().unwrap_or(Value::Null),
-                    "taps": r.get("taps").cloned().unwrap_or(Value::Null),
-                })
-            }
             "tap" => {
-                let (sel, options) = selector_and_options(body)?;
-                // Give the target a moment to appear, as a person would.
-                let timeout = Duration::from_millis(opt_u64(&options, "timeout_ms").unwrap_or(5000));
-                Box::pin(self.wait_for(&sel, timeout)).await?;
-                if options.get("settle").and_then(|v| v.as_bool()).unwrap_or(true) {
-                    Box::pin(self.settle_target(&sel)).await?;
-                }
-                let target = match body.as_object() {
-                    Some(m) if m.contains_key("selector") => m["selector"].clone(),
-                    _ => body.clone(),
+                let mut options = match body.as_object() {
+                    Some(map) if map.contains_key("selector") || map.contains_key("target") => map.clone(),
+                    _ => fields! { "target": body },
                 };
-                let r = Box::pin(self.tap_in_app(TapArgs {
-                    target,
-                    long_ms: opt_u64(&options, "long_ms"),
-                    double: options.get("double").and_then(|v| v.as_bool()).unwrap_or(false),
-                    no_wait: options.get("no_wait").and_then(|v| v.as_bool()).unwrap_or(false),
-                    expect: options.get("expect").cloned(),
-                    ax: match options.get("ax") {
-                        None => false,
-                        Some(Value::Bool(enabled)) => *enabled,
-                        Some(_) => return Err(Fail::invalid("ax must be a boolean")),
-                    },
-                }, expected_pid))
-                .await?;
+                if let Some(selector) = options.remove("selector")
+                    && options.insert("target".into(), selector).is_some()
+                {
+                    return Err(Fail::invalid("tap takes either selector or target"));
+                }
+                let timeout = options.remove("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+                let settle = options.remove("settle").and_then(|v| v.as_bool()).unwrap_or(true);
+                let tap: TapArgs = actions::parse_args(&Value::Object(options))?;
+                tap.validate()?;
+                if !tap.target.is_array() && let actions::Target::Selector(sel) = actions::parse_target(&tap.target)? {
+                    Box::pin(self.wait_for(&sel, Duration::from_millis(timeout))).await?;
+                    if settle {
+                        Box::pin(self.settle_target(&sel)).await?;
+                    }
+                }
+                let r = Box::pin(self.tap_in_app(tap, expected_pid)).await?;
+                if r.contains_key("taps") {
+                    return no_value(fields! { "screen_changed": r["screen_changed"], "taps": r["taps"] });
+                }
                 let mut record = fields! {
                     "screen_changed": r.get("screen_changed").cloned().unwrap_or(Value::Null),
                     "element": r.get("element").cloned().unwrap_or(Value::Null),
@@ -1195,6 +1189,14 @@ impl Session {
                 };
                 let r = Box::pin(self.cmd_swipe(args)).await?;
                 no_value(fields! { "screen_changed": r.get("screen_changed").cloned().unwrap_or(Value::Null) })
+            }
+            "multitouch" => {
+                let args = if body.is_array() {
+                    actions::MultitouchArgs { touches: actions::parse_args(body)? }
+                } else {
+                    actions::parse_args(body)?
+                };
+                no_value(Box::pin(self.cmd_multitouch(args)).await?)
             }
             "pinch" => {
                 let args: PinchArgs = match body {
@@ -1306,7 +1308,7 @@ impl Session {
                     }
                     if matches!(
                         kind,
-                        "launch" | "tap" | "type" | "swipe" | "pinch" | "scroll_until" | "read_list" | "button" | "key"
+                        "launch" | "tap" | "type" | "swipe" | "pinch" | "multitouch" | "scroll_until" | "read_list" | "button" | "key"
                     ) {
                         inputs_sent += 1;
                     }

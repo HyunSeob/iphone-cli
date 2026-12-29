@@ -1190,4 +1190,142 @@ mod tests {
         assert!(!ax.matches_request(id));
         assert!(ax.request().is_err());
     }
+
+    #[test]
+    fn multitouch_on_a_simulated_screen() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(simulate_multitouch).unwrap().join().unwrap();
+    }
+
+    // QuickJS runs on a separate thread. A paused clock can hit the script timeout before it starts.
+    #[tokio::main(flavor = "current_thread")]
+    async fn simulate_multitouch() {
+        use crate::{actions::parse_args, device::session::Gesture, reply::Outcome};
+        use serde_json::{Map, json};
+
+        let (mut ax, mut rx) = subscription();
+        let (notify, changed) = watch::channel(0);
+        ax.changed = changed;
+        let state = ax.state.clone();
+        assert!(accept(&state, button_screen("Map").0, Instant::now()));
+        let mut session = Session::new("00000000-TESTONLY-NOPHONE".into(), Default::default());
+        session.ax = Some(ax);
+        session.simulated_gestures = Some(Vec::new());
+        // Supply observations without opening any phone connections.
+        let phone = async {
+            while let Some(cmd) = rx.recv().await {
+                assert!(matches!(cmd, Cmd::Subscribe));
+                let at = state.lock().unwrap().asked_at.unwrap();
+                assert!(accept(&state, button_screen("Map").0, at + ANSWER_AT_LEAST));
+                notify.send_modify(|n| *n += 1);
+            }
+        };
+        let run = async {
+            for target in [json!("900,600"), json!("absent"), json!({"x":50,"y":-1})] {
+                let args = parse_args(&json!({"touches":[{"points":[{"at":"Map"}]},
+                    {"points":[{"at":"50,90"},{"at":target,"ms":100}]}]}))
+                .unwrap();
+                let fail = Box::pin(session.cmd_multitouch(args)).await.unwrap_err();
+                assert!(fail.message.contains("touches[1].points[1]"), "{fail}");
+                assert_eq!(fail.outcome, Outcome::NotSent);
+            }
+            let args = parse_args(&json!({"target":["Map", "1,1"],"fingers":3})).unwrap();
+            assert_eq!(Box::pin(session.cmd_tap(args)).await.unwrap_err().outcome, Outcome::NotSent);
+            let args = parse_args(&json!({"touches":vec![json!({"points":[{"at":"Map"}]});6]})).unwrap();
+            let fail = Box::pin(session.cmd_multitouch(args)).await.unwrap_err();
+            assert!(fail.message.contains("6 simultaneous"));
+            assert_eq!(fail.outcome, Outcome::NotSent);
+            assert!(session.simulated_gestures.as_ref().unwrap().is_empty());
+
+            let touches = json!([{"points":[{"at":{"label":"Map"}},{"at":{"x":80,"y":640},"ms":300}],"drag":true},
+                                 {"points":[{"at":"200,500","ms":200}]}]);
+            let result =
+                Box::pin(session.cmd_multitouch(parse_args(&json!({"touches":touches})).unwrap())).await.unwrap();
+            assert_eq!(result["touches"], 2);
+            assert_eq!(result["max_fingers"], 2);
+            assert_eq!(result["duration_ms"], 420);
+            assert_eq!(result["verified"], true);
+            assert_eq!(result["screen_changed"], false);
+            assert_eq!(result["sent"], true);
+
+            let code = r#"
+                tap(["Map", "100,150"], {fingers: 2});
+                multitouch([{points:[{at:"100,300"}]}]);
+                tap({x:100,y:100}, {fingers:3,double:true,no_wait:true});
+                return tap("Map", {fingers:4, long_ms:750, expect:"Map", settle:false});
+            "#;
+            let result = Box::pin(session.cmd_script(code, &Map::new())).await.unwrap();
+            assert_eq!(result["inputs_sent"], 4);
+            assert_eq!(result["outputs"]["expect_met"], true);
+
+            let steps = [
+                json!({"multitouch":touches}),
+                json!({"multitouch":{"touches":touches}}),
+                json!({"tap":{"selector":"Map","fingers":3,"settle":false,"no_wait":true}}),
+                json!({"swipe":{"direction":"up","fingers":4,"drag":true}}),
+                json!({"pinch":{"direction":"out","fingers":5}}),
+                json!({"multitouch":[]}),
+            ];
+            let fail = Box::pin(session.run_steps(&steps, &Map::new())).await.unwrap_err();
+            assert_eq!(fail.extra["inputs_sent"], 5, "{fail:?}");
+            assert_eq!(fail.extra["steps"][0]["max_fingers"], 2);
+            let sent = session.simulated_gestures.as_ref().unwrap();
+            let plans: Vec<_> = sent
+                .iter()
+                .map(|g| match g {
+                    Gesture::MultiTouch { plan, .. } => plan,
+                    _ => panic!("unexpected gesture {g:?}"),
+                })
+                .collect();
+            assert_eq!(plans.iter().map(|p| p.max_fingers).collect::<Vec<_>>(), [2, 2, 2, 1, 3, 4, 2, 2, 3, 4, 5]);
+            assert_ne!(plans[1].frames[0].contacts, plans[2].frames[0].contacts);
+            assert_eq!(plans[4].duration, Duration::from_millis(180));
+            assert_eq!(plans[5].duration, Duration::from_millis(750));
+            assert_eq!(plans[9].duration, Duration::from_millis(370));
+        };
+        tokio::select! {
+            () = phone => panic!("unexpected end of subscription"),
+            () = run => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multitouch_unread_fallback_requires_only_points_and_a_known_canvas() {
+        use crate::{
+            actions::parse_args,
+            device::display::{Canvas, Space},
+            reply::Outcome,
+        };
+        use serde_json::json;
+        for (target, known, expected) in [
+            ("20,40", true, None),
+            ("20,40", false, Some("ax_timeout")),
+            ("Map", true, Some("ax_timeout")),
+            ("431,40", true, Some("invalid_argument")),
+        ] {
+            let (ax, _rx) = subscription();
+            let mut session = Session::new("00000000-TESTONLY-NOPHONE".into(), Default::default());
+            session.ax = Some(ax);
+            session.simulated_gestures = Some(Vec::new());
+            session.last_screen = known.then_some(Canvas { space: Space::Screen, size: (430.0, 932.0), display: None });
+            let args = parse_args(&json!({"touches":[
+                {"points":[{"at":{"x":10,"y":20}}]}, {"points":[{"at":target}]}
+            ]}))
+            .unwrap();
+            let result = Box::pin(session.cmd_multitouch(args)).await;
+            let sent = session.simulated_gestures.as_ref().unwrap();
+            if let Some(code) = expected {
+                let fail = result.unwrap_err();
+                assert_eq!(fail.outcome, Outcome::NotSent);
+                assert_eq!(fail.code, code);
+                assert!(sent.is_empty());
+            } else {
+                let r = result.unwrap();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(r["verified"], false);
+                assert_eq!(r["screen_changed"], false);
+                assert_eq!(r["duration_ms"], 50);
+                assert!(r["note"].as_str().unwrap().contains("not verified"));
+            }
+        }
+    }
 }

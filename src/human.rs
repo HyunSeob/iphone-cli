@@ -293,6 +293,16 @@ pub fn render(cmd: &str, v: &Value) -> String {
             }
             None => syslog_status(v, &mut out),
         },
+        "multitouch" => {
+            out.push(format!(
+                "sent={} verified={}  screen_changed={}  touches={}  max_fingers={}  duration_ms={}  {} ms",
+                v["sent"], v["verified"], v["screen_changed"], v["touches"], v["max_fingers"],
+                v["duration_ms"], s(&v["elapsed_ms"])
+            ));
+            if let Some(note) = v["note"].as_str() {
+                out.push(format!("  {note}"));
+            }
+        }
         "script" | "batch" => {
             for line in v["logs"].as_array().into_iter().flatten() {
                 out.push(format!("  {}", s(line)));
@@ -444,5 +454,19 @@ mod tests {
         assert_eq!(render("tap", &v), "✓  element=\"검색\"  5 ms");
         let v = json!({"ok": false, "error": {"code": "x", "message": "m"}, "failed_step": {}, "failed_call": {}});
         render("script", &v);
+    }
+
+    #[test]
+    fn multitouch_reports_counts_and_unread_status() {
+        let text = render(
+            "multitouch",
+            &json!({
+                "ok":true, "sent":true, "verified":false, "screen_changed":false,
+                "touches":8, "max_fingers":2, "duration_ms":900, "elapsed_ms":1234, "note":"unread"
+            }),
+        );
+        for field in ["verified=false", "touches=8", "max_fingers=2", "duration_ms=900", "unread"] {
+            assert!(text.contains(field), "{text}");
+        }
     }
 }

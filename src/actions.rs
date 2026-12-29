@@ -21,7 +21,7 @@ use crate::{
         ax::trace,
         display::{Canvas, Space},
         input::Motion,
-        pinch,
+        multitouch, pinch,
         session::{Fresh, Gesture, Session, reuse},
     },
     fields,
@@ -97,6 +97,7 @@ fn provided_selector<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Va
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TapArgs {
+    pub fingers: Option<u8>,
     /// A selector (string or object), `"x,y"`, or `{x, y}`.
     pub target: Value,
     pub long_ms: Option<u64>,
@@ -111,6 +112,33 @@ pub struct TapArgs {
 }
 
 impl TapArgs {
+    pub(crate) fn validate(&self) -> Res<()> {
+        let n = multitouch::fingers(self.fingers.unwrap_or(1), 1).map_err(Fail::invalid)?;
+        if self.ax && n > 1 {
+            return Err(Fail::invalid("ax cannot be combined with multiple fingers"));
+        }
+        if self.double && self.long_ms.is_some() {
+            return Err(Fail::invalid("--double and --long cannot be combined"));
+        }
+        if let Some(ms) = self.long_ms && !(1..=60_000).contains(&ms) {
+            return Err(Fail::invalid("--long must be 1..60000 ms"));
+        }
+        Ok(())
+    }
+
+    fn gesture(&self, on: Canvas, at: (f64, f64)) -> Res<Gesture> {
+        let hold = Duration::from_millis(self.long_ms.unwrap_or(50));
+        let n = self.fingers.unwrap_or(1);
+        Ok(if n > 1 {
+            let plan = multitouch::tap(on.size, at, n, hold, self.double).map_err(Fail::invalid)?;
+            Gesture::MultiTouch { on, plan }
+        } else if self.double {
+            Gesture::DoubleTap { on, at }
+        } else {
+            Gesture::Tap { on, at, hold }
+        })
+    }
+
     fn expectation(&self) -> Res<Option<Selector>> {
         if self.no_wait && self.expect.is_some() {
             return Err(Fail::invalid("expect cannot be combined with no_wait"));
@@ -189,6 +217,7 @@ fn tap_result(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SwipeArgs {
+    pub fingers: Option<u8>,
     pub direction: Option<String>,
     pub from: Option<[f64; 2]>,
     pub to: Option<[f64; 2]>,
@@ -200,6 +229,7 @@ pub struct SwipeArgs {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PinchArgs {
+    pub fingers: Option<u8>,
     /// `in` (scale 0.5) or `out` (scale 2); not with `scale`.
     pub direction: Option<String>,
     /// End span over start span, 0.25..4.
@@ -228,6 +258,32 @@ impl PinchArgs {
         pinch::check_motion(scale, rotate).map_err(Fail::invalid)?;
         Ok((scale, rotate))
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultitouchArgs {
+    pub touches: Vec<TouchStroke>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchStroke {
+    pub points: Vec<TouchWaypoint>,
+    #[serde(default)]
+    pub drag: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchWaypoint {
+    pub at: Value,
+    pub ms: Option<u64>,
+}
+
+fn point_error(mut fail: Fail, (i, j): (usize, usize)) -> Fail {
+    fail.message = format!("touches[{i}].points[{j}]: {}", fail.message);
+    fail
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -457,6 +513,26 @@ struct Spot {
     at: (f64, f64),
     on: Canvas,
     element: Option<Element>,
+}
+
+impl Spot {
+    fn resolve(target: &Target, screen: &Screen) -> Res<Self> {
+        match target {
+            Target::Selector(sel) => {
+                let el = resolve_one(sel, screen)?;
+                let at = tap_point(el, screen)?;
+                Ok(Self { at, on: screen.canvas(screen.space_of(el)), element: Some(el.clone()) })
+            }
+            Target::Point(x, y) => {
+                let on = screen.canvas(screen.point_space());
+                let (w, h) = on.size;
+                if !(0.0..=w).contains(x) || !(0.0..=h).contains(y) {
+                    return Err(Fail::invalid(format!("point {x},{y} is outside the {w}x{h} screen")));
+                }
+                Ok(Self { at: (*x, *y), on, element: screen.element_at(*x, *y).cloned() })
+            }
+        }
+    }
 }
 
 /// The reading failed because the phone's accessibility daemon gave none on a
@@ -907,23 +983,12 @@ impl Session {
             return Err(Fail::not_sent("no_screen_size", "the reading has no application frame"));
         }
         let mut spots = Vec::with_capacity(targets.len());
-        for target in targets {
+        for (i, target) in targets.iter().enumerate() {
             crate::ipc::check_client()?;
-            spots.push(match target {
-                Target::Selector(sel) => {
-                    let el = resolve_one(sel, &screen)?;
-                    let at = tap_point(el, &screen)?;
-                    Spot { at, on: screen.canvas(screen.space_of(el)), element: Some(el.clone()) }
-                }
-                Target::Point(x, y) => {
-                    let on = screen.canvas(screen.point_space());
-                    let (w, h) = on.size;
-                    if *x < 0.0 || *y < 0.0 || *x > w || *y > h {
-                        return Err(Fail::invalid(format!("point {x},{y} is outside the {w}x{h} screen")));
-                    }
-                    Spot { at: (*x, *y), on, element: screen.element_at(*x, *y).cloned() }
-                }
-            });
+            let spot = Spot::resolve(target, &screen).map_err(|f| {
+                if targets.len() > 1 { f.with("target_index", i) } else { f }
+            })?;
+            spots.push(spot);
         }
         Ok((screen, spots))
     }
@@ -985,6 +1050,10 @@ impl Session {
     /// depends on whether the phone has more than one display, and an input
     /// session is what tells.
     async fn locate_ready(&mut self, targets: &[Target]) -> Res<(Screen, Vec<Spot>)> {
+        #[cfg(test)]
+        if self.simulated_gestures.is_some() {
+            return self.locate(targets, Fresh::MaxAge(reuse())).await;
+        }
         if self.displays_unknown() {
             self.ensure_input().await?;
         }
@@ -1031,13 +1100,12 @@ impl Session {
     }
 
     pub(crate) async fn tap_in_app(&mut self, args: TapArgs, expected_pid: Option<i64>) -> Res {
-        if args.double && args.long_ms.is_some() {
-            return Err(Fail::invalid("--double and --long cannot be combined"));
-        }
-        if let Some(ms) = args.long_ms
-            && !(1..=60_000).contains(&ms)
-        {
-            return Err(Fail::invalid("--long must be 1..60000 ms"));
+        args.validate()?;
+        if let Some(targets) = args.target.as_array() {
+            if args.expect.is_some() || args.ax {
+                return Err(Fail::invalid("expect and ax require a single tap target"));
+            }
+            return self.tap_sequence(targets, &args).await;
         }
         let expect = args.expectation()?;
         let target = parse_target(&args.target)?;
@@ -1057,11 +1125,7 @@ impl Session {
                 Err(read_failed) => return self.tap_unread(&target, &args, read_failed).await,
             };
             let Spot { at, on, element } = spots.remove(0);
-            let gesture = if args.double {
-                Gesture::DoubleTap { on, at }
-            } else {
-                Gesture::Tap { on, at, hold: Duration::from_millis(args.long_ms.unwrap_or(50)) }
-            };
+            let gesture = args.gesture(on, at)?;
             let began = Instant::now();
             self.send_gesture(gesture).await?;
             (screen, element, Some(at), began)
@@ -1146,15 +1210,11 @@ impl Session {
         };
         let (x, y) = (*x, *y);
         let (w, h) = on.size;
-        if x < 0.0 || y < 0.0 || x > w || y > h {
+        if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
             return Err(Fail::invalid(format!("point {x},{y} is outside the {w}x{h} screen")));
         }
         let at = (x, y);
-        let gesture = if args.double {
-            Gesture::DoubleTap { on, at }
-        } else {
-            Gesture::Tap { on, at, hold: Duration::from_millis(args.long_ms.unwrap_or(50)) }
-        };
+        let gesture = args.gesture(on, at)?;
         self.send_gesture(gesture).await?;
         Ok(fields! {
             "sent": true,
@@ -1171,7 +1231,7 @@ impl Session {
     /// is found before the first tap goes
     /// out, nothing is re-read in between, and the screen is read once at the
     /// end. For keypads and other screens that hold still while tapped.
-    pub(crate) async fn tap_sequence(&mut self, targets: &[Value]) -> Res {
+    async fn tap_sequence(&mut self, targets: &[Value], args: &TapArgs) -> Res {
         if targets.is_empty() {
             return Err(Fail::invalid("the tap list is empty"));
         }
@@ -1182,9 +1242,10 @@ impl Session {
             .iter()
             .map(|spot| spot.element.as_ref().map(brief).unwrap_or(Value::Null))
             .collect();
+        // A later target may lack room. Plan every tap before sending the first.
+        let taps = spots.into_iter().map(|spot| args.gesture(spot.on, spot.at)).collect::<Res<Vec<_>>>()?;
         let input_began = Instant::now();
-        for (i, spot) in spots.iter().enumerate() {
-            let tap = Gesture::Tap { on: spot.on.clone(), at: spot.at, hold: Duration::from_millis(50) };
+        for (i, tap) in taps.into_iter().enumerate() {
             if let Err(mut fail) = self.send_gesture(tap).await {
                 if i > 0 {
                     // The earlier taps of the list did go out.
@@ -1215,6 +1276,21 @@ impl Session {
         Ok(out)
     }
 
+    fn swipe_gesture(
+        on: Canvas,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration: Duration,
+        motion: Motion,
+        fingers: u8,
+    ) -> Res<Gesture> {
+        if fingers == 1 {
+            return Ok(Gesture::Drag { on, from, to, duration, motion });
+        }
+        let plan = multitouch::swipe(on.size, from, to, fingers, duration, motion).map_err(Fail::invalid)?;
+        Ok(Gesture::MultiTouch { on, plan })
+    }
+
     /// Drag between two points of `space` and report whether the screen
     /// changed. `None`: points given by hand, in the space of the app in
     /// front.
@@ -1225,6 +1301,7 @@ impl Session {
         space: Option<Space>,
         duration: Duration,
         motion: Motion,
+        fingers: u8,
     ) -> Res<(bool, Option<Screen>)> {
         let (_, screen) = self
             .screen(Fresh::MaxAge(reuse()), false, BuildOptions::default())
@@ -1235,13 +1312,13 @@ impl Session {
         let on = screen.canvas(space.unwrap_or_else(|| screen.point_space()));
         let (w, h) = on.size;
         for (x, y) in [from, to] {
-            if x < 0.0 || y < 0.0 || x > w || y > h {
+            if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
                 return Err(Fail::invalid(format!("point {x},{y} is outside the {w}x{h} screen")));
             }
         }
         let before = screen.signature();
         let input_began = Instant::now();
-        self.send_gesture(Gesture::Drag { on, from, to, duration, motion }).await?;
+        self.send_gesture(Self::swipe_gesture(on, from, to, duration, motion, fingers)?).await?;
         let mut after = self.observe(input_began, AFTER_DRAG).await.map(|(_, s)| s);
         if motion == Motion::Flick {
             // The content coasts after a flick: read until two readings agree.
@@ -1269,6 +1346,7 @@ impl Session {
     }
 
     pub async fn cmd_swipe(&mut self, args: SwipeArgs) -> Res {
+        let fingers = multitouch::fingers(args.fingers.unwrap_or(1), 1).map_err(Fail::invalid)?;
         let read = self
             .screen(Fresh::MaxAge(reuse()), false, BuildOptions::default())
             .await;
@@ -1308,11 +1386,11 @@ impl Session {
         if let Some(on) = unread {
             // `unread_screen`: drag on the last known size, read nothing after.
             for (x, y) in [from, to] {
-                if x < 0.0 || y < 0.0 || x > w || y > h {
+                if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
                     return Err(Fail::invalid(format!("point {x},{y} is outside the {w}x{h} screen")));
                 }
             }
-            self.send_gesture(Gesture::Drag { on, from, to, duration, motion }).await?;
+            self.send_gesture(Self::swipe_gesture(on, from, to, duration, motion, fingers)?).await?;
             return Ok(fields! {
                 "sent": true,
                 "verified": false,
@@ -1322,7 +1400,7 @@ impl Session {
                 "note": UNREAD_NOTE,
             });
         }
-        let (changed, after) = self.drag_points(from, to, space, duration, motion).await?;
+        let (changed, after) = self.drag_points(from, to, space, duration, motion, fingers).await?;
         Ok(fields! {
             "sent": true,
             "verified": after.is_some(),
@@ -1332,11 +1410,12 @@ impl Session {
         })
     }
 
-    /// Two fingers pinching, spreading or turning around a point. Arguments
+    /// Fingers pinching, spreading or turning around a point. Arguments
     /// that cannot make a gesture, or a point with no room for one, fail
     /// before anything is sent. `screen_changed: false` is a fair answer on a
     /// screen that does not zoom.
     pub async fn cmd_pinch(&mut self, args: PinchArgs) -> Res {
+        let fingers = multitouch::fingers(args.fingers.unwrap_or(2), 2).map_err(Fail::invalid)?;
         let (scale, rotate) = args.motion()?;
         let duration = Duration::from_millis(args.duration_ms.unwrap_or(500).clamp(100, 10_000));
         let target = (!args.at.is_null()).then(|| parse_target(&args.at)).transpose()?;
@@ -1369,17 +1448,92 @@ impl Session {
         };
         let size = on.size;
         let center = at.unwrap_or((size.0 / 2.0, size.1 / 2.0));
-        let plan = pinch::plan(&pinch::Spec { screen: size, center, scale, rotate, duration }).map_err(Fail::invalid)?;
+        let plan = pinch::plan(&pinch::Spec { fingers, screen: size, center, scale, rotate, duration }).map_err(Fail::invalid)?;
         let span = [(plan.span.0 * 10.0).round() / 10.0, (plan.span.1 * 10.0).round() / 10.0];
         let input_began = Instant::now();
-        self.send_gesture(Gesture::Pinch { on, plan }).await?;
-        let mut out = fields! {
+        self.send_gesture(Gesture::MultiTouch { on, plan: plan.motion }).await?;
+        let out = fields! {
             "sent": true,
             "center": [(center.0 * 10.0).round() / 10.0, (center.1 * 10.0).round() / 10.0],
             "scale": scale,
             "rotate": rotate,
             "span": span,
         };
+        self.observe_gesture(out, before, input_began).await
+    }
+
+    pub async fn cmd_multitouch(&mut self, args: MultitouchArgs) -> Res {
+        if args.touches.is_empty() {
+            return Err(Fail::invalid("touches must not be empty"));
+        }
+        let mut targets = Vec::new();
+        let mut indices = Vec::new();
+        let mut timelines = Vec::new();
+        for (i, stroke) in args.touches.iter().enumerate() {
+            let times = multitouch::times(i, stroke.points.iter().map(|p| p.ms)).map_err(Fail::invalid)?;
+            timelines.push((times, stroke.drag));
+            for (j, point) in stroke.points.iter().enumerate() {
+                let target = parse_target(&point.at).map_err(|f| point_error(f, (i, j)))?;
+                if let Target::Point(x, y) = target
+                    && !(x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0)
+                {
+                    return Err(point_error(Fail::invalid("coordinates must be finite and non-negative"), (i, j)));
+                }
+                indices.push((i, j));
+                targets.push(target);
+            }
+        }
+        multitouch::check_overlap(&timelines).map_err(Fail::invalid)?;
+        let (on, points, before) = match self.locate_ready(&targets).await {
+            Ok((screen, spots)) => {
+                // A system selector and an app selector may use different
+                // axes on Duo. Interpolate them in one physical space.
+                let on = screen.canvas(Space::Panel);
+                let points: Vec<_> = spots
+                    .into_iter()
+                    .map(|spot| match &on.display {
+                        Some(display) => display.on_panel(spot.on.space, spot.at),
+                        None => spot.at,
+                    })
+                    .collect();
+                (on, points, Some(screen.signature()))
+            }
+            Err(mut f) => {
+                if let Some(index) = f.extra.remove("target_index").and_then(|v| v.as_u64()) {
+                    return Err(point_error(f, indices[index as usize]));
+                }
+                let Some(on) = self.unread_screen(&f) else {
+                    return Err(if targets.len() == 1 { point_error(f, indices[0]) } else { f });
+                };
+                let mut points = Vec::new();
+                for target in targets {
+                    let Target::Point(x, y) = target else { return Err(f) };
+                    points.push((x, y));
+                }
+                (on, points, None)
+            }
+        };
+        let mut points = points.into_iter();
+        let strokes = timelines
+            .into_iter()
+            .map(|(times, drag)| multitouch::Stroke { points: times.into_iter().zip(&mut points).collect(), drag })
+            .collect();
+        let plan = multitouch::plan(on.size, strokes).map_err(Fail::invalid)?;
+        let out = fields! {
+            "sent": true, "touches": args.touches.len(),
+            "max_fingers": plan.max_fingers, "duration_ms": plan.duration.as_millis(),
+        };
+        let input_began = Instant::now();
+        self.send_gesture(Gesture::MultiTouch { on, plan }).await?;
+        self.observe_gesture(out, before, input_began).await
+    }
+
+    async fn observe_gesture(
+        &mut self,
+        mut out: crate::reply::Fields,
+        before: Option<Vec<ElementSignature>>,
+        input_began: Instant,
+    ) -> Res {
         let Some(before) = before else {
             out.insert("verified".into(), json!(false));
             out.insert("screen_changed".into(), json!(false));
@@ -1410,7 +1564,7 @@ impl Session {
         };
         // A drag that slows to a stop moves the list by the finger's distance,
         // without a fling that would overshoot.
-        self.drag_points(from, to, Some(Space::Screen), Duration::from_millis(500), Motion::Place)
+        self.drag_points(from, to, Some(Space::Screen), Duration::from_millis(500), Motion::Place, 1)
             .await
     }
 
@@ -2036,6 +2190,29 @@ mod tap_tests {
                 {"id": "ad", "role": "text", "label": "A"},
             ]
         })).unwrap()
+    }
+
+    #[test]
+    fn omitted_and_explicit_single_finger_taps_and_swipes_keep_the_original_path() {
+        let on = screen().canvas(Space::Screen);
+        let at = (80.0, 200.0);
+        for fingers in [None, Some(1)] {
+            let mut args = TapArgs { fingers, ..Default::default() };
+            assert!(matches!(args.gesture(on.clone(), at).unwrap(),
+                Gesture::Tap { hold, .. } if hold == Duration::from_millis(50)));
+            args.double = true;
+            assert!(matches!(args.gesture(on.clone(), at).unwrap(), Gesture::DoubleTap { .. }));
+            let swipe = Session::swipe_gesture(
+                on.clone(),
+                at,
+                (180.0, 500.0),
+                Duration::from_millis(250),
+                Motion::Flick,
+                fingers.unwrap_or(1),
+            )
+            .unwrap();
+            assert!(matches!(swipe, Gesture::Drag { motion: Motion::Flick, .. }));
+        }
     }
 
     fn result(after: Option<&Screen>, expect: Option<&str>, no_wait: bool) -> Value {
