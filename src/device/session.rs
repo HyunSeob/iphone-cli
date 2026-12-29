@@ -45,7 +45,7 @@ pub enum Gesture {
     Drag { on: Canvas, from: (f64, f64), to: (f64, f64), duration: Duration, motion: crate::device::input::Motion },
     Button { page: u64, usage: u64, hold: Duration },
     /// The plan's contacts are normalized on `on`.
-    Pinch { on: Canvas, plan: crate::device::pinch::Plan },
+    MultiTouch { on: Canvas, plan: crate::device::multitouch::Plan },
 }
 
 /// How fresh a reading must be.
@@ -953,7 +953,7 @@ impl Session {
                 Gesture::DoubleTap { on, at } => input.double_tap(on, *at).await,
                 Gesture::Drag { on, from, to, duration, motion } => input.drag(on, *from, *to, *duration, *motion).await,
                 Gesture::Button { page, usage, hold } => input.button(*page, *usage, *hold).await,
-                Gesture::Pinch { on, plan } => input.pinch(on, plan).await,
+                Gesture::MultiTouch { on, plan } => input.multitouch(on, plan).await,
             };
             let Err(e) = sent else {
                 return Ok(());
@@ -963,10 +963,13 @@ impl Session {
             }
             // A refused press is not a broken HID connection. Keep the
             // session and never retry it on another connection.
-            if let Some(failure) = e.downcast_ref::<Fail>() {
+            // If even cleanup failed, abandon the session so it retries the
+            // lift on its own target. A failed first write might have landed.
+            let held = input.has_held_contacts();
+            if !held && let Some(failure) = e.downcast_ref::<Fail>() {
                 return Err(failure.clone());
             }
-            let untouched = input.reports_sent() == before;
+            let untouched = !held && input.reports_sent() == before;
             self.drop_input();
             crate::ipc::check_client()?;
             if attempt == 0 && untouched {

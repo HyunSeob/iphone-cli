@@ -149,9 +149,11 @@ Every command prints JSON; add `--human` for people. The device is chosen by `--
 | `iph setup` / `iph doctor` | Preparation and checks |
 | `iph read [--app] [--all] [--full] [--raw] [--max-age ms] [--request-id ID] [--reask]` | Elements on screen. `--all` includes off-screen ones, `--full` adds identifiers (about 0.5 s more), `--raw` attaches every numbered attribute, `--app` keeps the app in front and what hangs under it, web view content from its web process included. When the app in front shows nothing but itself, it reads again for up to 3 s, then adds a `no_elements` warning |
 | `iph find <selector>` | Elements matching a selector |
-| `iph tap <selector \| x,y> [--long ms] [--double] [--no-wait] [--expect selector] [--ax]` | Tap the middle of an element, or a point. It waits for the screen to change and hold still and returns that screen (`elements`, as `iph read` gives them), so no read has to follow. `--no-wait` reads once right after the tap and returns no elements |
-| `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | Swipe. `--drag` slows to a stop before lifting, so nothing coasts |
-| `iph pinch [in\|out] [--scale F] [--rotate DEG] [--at selector \| x,y] [--duration ms]` | Two fingers. `out` spreads them (zoom in, scale 2), `in` pinches them (zoom out, scale 0.5); `--scale` takes 0.25 to 4, `--rotate` degrees (clockwise is positive). They meet in the middle of the screen or at `--at`. `screen_changed: false` is a fair answer on a screen that does not zoom |
+| `iph tap <selector \| x,y> [--fingers N] [--long ms] [--double] [--no-wait] [--expect selector] [--ax]` | Tap the middle of an element, or a point. It waits for the screen to change and hold still and returns that screen (`elements`, as `iph read` gives them), so no read has to follow. `--no-wait` reads once right after the tap and returns no elements |
+| `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--fingers N] [--duration ms] [--drag]` | Swipe. `--drag` slows to a stop before lifting, so nothing coasts |
+| `iph pinch [in\|out] [--fingers N] [--scale F] [--rotate DEG] [--at selector \| x,y] [--duration ms]` | 2–5 fingers (default 2). `out` spreads them (zoom in, scale 2), `in` pinches them (zoom out, scale 0.5); `--scale` takes 0.25 to 4, `--rotate` degrees (clockwise is positive). They meet in the middle of the screen or at `--at`. `screen_changed: false` is a fair answer on a screen that does not zoom |
+| `iph multitouch tap <target> <target> … [--hold ms]` | Press 2–5 selectors or points together for 50 ms by default |
+| `iph multitouch run <file or ->` | Read independent paths and timing as JSON from a file or stdin |
 | `iph scroll <up\|down> [--until selector] [--max N] [--ax-at selector]` | One step, or until an element shows |
 | `iph type <text> [--clear] [--submit]` | Paste text into the field that has the keyboard (any language, emoji). The clipboard is put back and the field's value checked |
 | `iph key <key>` | `return`, `esc`, `tab`, `cmd+a` … |
@@ -166,6 +168,23 @@ Every command prints JSON; add `--human` for people. The device is chosen by `--
 | `iph dnd <on\|off\|status>` | Turn Do Not Disturb on, put the earlier Focus back, or show the current state |
 | `iph syslog <start\|read\|stop\|status> [--app app] [--process name] [--pid N] [--level L] [--after SEQ] [--grep RE] [--max N] [-o file]` | Capture the phone's log in memory while other commands run; `read` returns what is new without stopping it, `stop` can return the latest matching entries. See [Phone log](#phone-log) |
 | `iph stop` | Stop the resident process for this phone |
+
+### Multi-finger gestures
+
+`iph tap "Map" --fingers 2 --double` double-taps around the target with two fingers. `iph swipe up --fingers 3` moves three fingers in parallel. Tap and swipe take 1–5 fingers (default 1), pinch takes 2–5 (default 2). `--ax` requires one finger. Spacing shrinks near an edge. If the pattern cannot fit, the command stops before input.
+
+`tap([a, b], {fingers: 2})` taps a and then b with two fingers each. To press two separate targets together, use `iph multitouch tap "Left" "Right" --hold 300`. This example moves one finger and taps another point for 50 ms at 200 ms.
+
+```sh
+iph multitouch run - <<'JSON'
+{"touches":[
+  {"points":[{"at":"80,700"},{"at":"160,700","ms":300},{"at":"160,700","ms":800}],"drag":true},
+  {"points":[{"at":"320,700","ms":200}]}
+]}
+JSON
+```
+
+Each `at` can be `"x,y"`, `{"x":80,"y":700}` or a selector. All targets resolve on the same screen. Times are absolute milliseconds from gesture start. Only the first `ms` may be omitted (default 0). For paths, times must never decrease and the last must exceed the first. Movement is linear between points. Repeat a position to hold it. With `drag: true` the last move slows to a stop and the finger rests another 120 ms. The limit is 10 seconds total and five contacts including lifts. After using all five slots, allow at least 16 ms after a lift before the next press. `run` also accepts the bare `touches` array.
 
 ### Slow screen readings
 
@@ -344,10 +363,11 @@ iph scripts                            # list saved scripts
 | Function | What it does |
 |---|---|
 | `read(opts)` · `find(selector, opts)` · `apps()` | Same arguments and result as the command of that name |
-| `tap(target, {ax, expect, long_ms, double, timeout_ms, settle})` | For a selector: waits up to 5 s for it to appear and taps once it has been in the same place on two readings in a row (a screen that has just come up may still shift its rows). `settle: false` turns that off |
-| `tap([a, b, …])` | Tap several targets in a row on the screen as it is, without reading in between (keypads) |
-| `swipe(direction \| {from, to}, {duration_ms, drag})` · `scroll(direction, {until, max, ax_at})` | Swipe, scroll |
-| `pinch(direction \| {scale, rotate, at}, {duration_ms})` | Pinch, spread or turn two fingers (as `iph pinch`) |
+| `tap(target, {fingers, ax, expect, long_ms, double, timeout_ms, settle})` | For a selector: waits up to 5 s for it to appear and taps once it has been in the same place on two readings in a row (a screen that has just come up may still shift its rows). `settle: false` turns that off |
+| `tap([a, b, …], {fingers})` | Tap several targets in a row on the screen as it is, without reading in between (keypads) |
+| `swipe(direction \| {from, to}, {duration_ms, drag, fingers})` · `scroll(direction, {until, max, ax_at})` | Swipe, scroll |
+| `pinch(direction \| {scale, rotate, at}, {duration_ms, fingers})` | Pinch, spread or turn 2–5 fingers (as `iph pinch`) |
+| `multitouch(strokes)` · `multitouch({touches: strokes})` | Independent positions and timing per finger |
 | `type(text, {clear, submit})` · `key(name)` · `button(name)` | Type, key, button |
 | `launch(app, {restart, arguments, environment})` | Launch and check it is in front. `restart` quits it first so it starts on its first screen. `arguments` (array of strings) and `environment` (object of strings) go to the new process and imply `restart` |
 | `waitFor(selector, {timeout_ms})` | Until the element appears (8 s by default). It sits out a system panel (Face ID) that covers the app for a moment |
@@ -377,9 +397,10 @@ Examples: [`settings-version`](scripts/settings-version.js), [`calculator-multip
 |---|---|
 | `launch: <app>` or `{app, restart, arguments, environment}` | Launch and check it is in front |
 | `wait_for: <selector>` or `{selector, timeout_ms}` | Until the element appears (8 s by default) |
-| `tap: <selector>` or `{selector, ax, expect, long_ms, double, timeout_ms}` · `tap: [selector, …]` | Tap, tap several in a row |
-| `type: <text>` or `{text, clear, submit}` · `swipe: <direction>` or `{from, to, duration_ms, drag}` | Type, swipe |
-| `pinch: <in\|out>` or `{direction, scale, rotate, at, duration_ms}` | Pinch, spread or turn two fingers |
+| `tap: <selector>` or `{selector, fingers, ax, expect, long_ms, double, timeout_ms}` · `tap: [selector, …]` | Tap, tap several in a row |
+| `type: <text>` or `{text, clear, submit}` · `swipe: <direction>` or `{from, to, duration_ms, drag, fingers}` | Type, swipe |
+| `pinch: <in\|out>` or `{direction, scale, rotate, at, duration_ms, fingers}` | Pinch, spread or turn 2–5 fingers |
+| `multitouch: [stroke, …]` · `multitouch: {touches: […]}` | Same stroke format as the script function |
 | `scroll_until: <selector>` or `{selector, direction, max}` | Scroll until it shows |
 | `read_field: {name, selector, take, regex}` · `read_list: {name, row, columns, …}` | Read one value, read a list (as `readField` and `readList`) |
 | `assert: <selector>` · `button: home` · `key: return` · `sleep: 500` | Continue only if it is there, button, key, wait (ms) |
@@ -402,7 +423,7 @@ ln -s "$PWD/skills/iph" ~/.claude/skills/iph                    # Claude Code
 ln -s "$PWD/skills/iph" ~/.codex/skills/iph                     # Codex
 ```
 
-Tools: `iph_connect`, `iph_read`, `iph_find`, `iph_tap`, `iph_swipe`, `iph_pinch`, `iph_scroll`, `iph_type`, `iph_key`, `iph_button`, `iph_launch`, `iph_apps`, `iph_screenshot`, `iph_record`, `iph_batch`, `iph_script`, `iph_run`, `iph_scripts`, `iph_doctor`, `iph_dnd`, `iph_syslog`. Arguments and results are the same as the CLI's; `iph_launch` takes `arguments` (array of strings) and `environment` (object of strings). `iph_script` takes `code` (JavaScript) and `args`; `iph_run` takes `name` and `args`. Guidance for agents: [skills/iph/SKILL.md](skills/iph/SKILL.md).
+Tools: `iph_connect`, `iph_read`, `iph_find`, `iph_tap`, `iph_swipe`, `iph_pinch`, `iph_multitouch`, `iph_scroll`, `iph_type`, `iph_key`, `iph_button`, `iph_launch`, `iph_apps`, `iph_screenshot`, `iph_record`, `iph_batch`, `iph_script`, `iph_run`, `iph_scripts`, `iph_doctor`, `iph_dnd`, `iph_syslog`. Arguments and results are the same as the CLI's; `iph_launch` takes `arguments` (array of strings) and `environment` (object of strings). `iph_script` takes `code` (JavaScript) and `args`; `iph_run` takes `name` and `args`. Guidance for agents: [skills/iph/SKILL.md](skills/iph/SKILL.md).
 
 MCP Registry: `mcp-name: io.github.HyunSeob/iphone-cli`
 

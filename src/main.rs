@@ -89,6 +89,9 @@ enum Cmd {
     },
     /// Tap an element (selector) or a point (x,y).
     Tap {
+        /// Number of fingers (1 to 5, default 1).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        fingers: Option<u8>,
         target: String,
         /// Hold for this many milliseconds.
         #[arg(long)]
@@ -107,6 +110,9 @@ enum Cmd {
     },
     /// Swipe: up, down, left, right, or x1,y1,x2,y2.
     Swipe {
+        /// Number of fingers (1 to 5, default 1).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        fingers: Option<u8>,
         direction: String,
         /// Milliseconds the movement takes.
         #[arg(long)]
@@ -115,8 +121,11 @@ enum Cmd {
         #[arg(long)]
         drag: bool,
     },
-    /// Pinch in or out, or turn: two fingers around the middle of the screen or a target.
+    /// Pinch in or out, or turn around the middle of the screen or a target.
     Pinch {
+        /// Number of fingers (2 to 5, default 2).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(2..=5))]
+        fingers: Option<u8>,
         /// `in` or `out`; or give `--scale` and/or `--rotate` instead.
         direction: Option<String>,
         /// End span over start span, 0.25..4 (above 1 spreads the fingers).
@@ -132,6 +141,9 @@ enum Cmd {
         #[arg(long)]
         duration: Option<u64>,
     },
+    /// Touch independent targets together or play timed paths.
+    #[command(subcommand)]
+    Multitouch(Multitouch),
     /// Scroll the content up or down, optionally until an element shows.
     Scroll {
         direction: String,
@@ -258,6 +270,48 @@ enum Cmd {
     /// Internal: send a raw daemon command (recovery tests).
     #[command(hide = true)]
     Debug { command: String },
+}
+
+#[derive(Subcommand)]
+enum Multitouch {
+    /// Press two to five selectors or x,y points simultaneously.
+    Tap {
+        #[arg(required = true, num_args = 2..=5)]
+        targets: Vec<String>,
+        /// Hold all fingers for this many milliseconds.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=10000))]
+        hold: u64,
+    },
+    /// Read a JSON touches object or stroke array from a file or stdin (-).
+    Run { file: String },
+}
+
+fn read_json(file: &str) -> Result<Value, Fail> {
+    let text = if file == "-" {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map(|_| s)
+    } else {
+        std::fs::read_to_string(file)
+    }
+    .map_err(|e| Fail::invalid(format!("{file}: {e}")))?;
+    serde_json::from_str(&text).map_err(|e| Fail::invalid(format!("{file}: not JSON: {e}")))
+}
+
+fn multitouch_args(command: Multitouch) -> Result<Value, Fail> {
+    match command {
+        Multitouch::Tap { targets, hold } => {
+            let touches: Vec<_> = targets
+                .into_iter()
+                .map(|at| json!({"points": [{"at": at, "ms": 0}, {"at": at, "ms": hold}]}))
+                .collect();
+            Ok(json!({"touches": touches}))
+        }
+        Multitouch::Run { file } => match read_json(&file)? {
+            strokes @ Value::Array(_) => Ok(json!({"touches": strokes})),
+            spec @ Value::Object(_) => Ok(spec),
+            _ => Err(Fail::invalid("multitouch needs a touches object or a stroke array")),
+        },
+    }
 }
 
 fn print(value: &Value, human_out: bool, cmd: &str) {
@@ -436,25 +490,36 @@ async fn run(cli: Cli) -> i32 {
                 "request_id": request_id, "reask": reask }),
         ),
         Cmd::Find { selector, all } => ("find", json!({ "selector": selector, "all": all })),
-        Cmd::Tap { target, long, double, no_wait, expect, ax } => {
-            let mut args = json!({ "target": target, "long_ms": long, "double": double, "no_wait": no_wait, "ax": ax });
+        Cmd::Tap { target, long, double, no_wait, expect, ax, fingers } => {
+            let mut args = json!({ "fingers": fingers, "target": target, "long_ms": long, "double": double, "no_wait": no_wait, "ax": ax });
             if let Some(selector) = expect {
                 args["expect"] = json!(selector);
             }
             ("tap", args)
         }
-        Cmd::Swipe { direction, duration, drag } => match swipe_args(&direction, duration, drag) {
-            Ok(v) => ("swipe", v),
+        Cmd::Swipe { direction, duration, drag, fingers } => match swipe_args(&direction, duration, drag) {
+            Ok(mut v) => {
+                v["fingers"] = json!(fingers);
+                ("swipe", v)
+            }
             Err(f) => {
                 let v = envelope(Err(f), started);
                 print(&v, human_out, "swipe");
                 return exit_code(&v);
             }
         },
-        Cmd::Pinch { direction, scale, rotate, at, duration } => (
+        Cmd::Pinch { direction, scale, rotate, at, duration, fingers } => (
             "pinch",
-            json!({ "direction": direction, "scale": scale, "rotate": rotate, "at": at, "duration_ms": duration }),
+            json!({ "fingers": fingers, "direction": direction, "scale": scale, "rotate": rotate, "at": at, "duration_ms": duration }),
         ),
+        Cmd::Multitouch(command) => match multitouch_args(command) {
+            Ok(v) => ("multitouch", v),
+            Err(f) => {
+                let v = envelope(Err(f), started);
+                print(&v, human_out, "multitouch");
+                return exit_code(&v);
+            }
+        },
         Cmd::Scroll { direction, until, max, ax_at } => {
             let mut args = json!({ "direction": direction, "until": until, "max": max });
             if let Some(selector) = ax_at {
@@ -507,22 +572,10 @@ async fn run(cli: Cli) -> i32 {
             ("record", json!({ "action": action, "path": path, "display": display }))
         }
         Cmd::Batch { file } => {
-            let text = if file == "-" {
-                let mut s = String::new();
-                std::io::stdin().read_to_string(&mut s).map(|_| s)
-            } else {
-                std::fs::read_to_string(&file)
-            };
-            let steps = text
-                .map_err(|e| Fail::invalid(format!("{file}: {e}")))
-                .and_then(|t| {
-                    serde_json::from_str::<Value>(&t)
-                        .map_err(|e| Fail::invalid(format!("{file}: not JSON: {e}")))
-                })
-                .and_then(|v| match v {
-                    Value::Array(_) => Ok(v),
-                    _ => Err(Fail::invalid("batch needs a JSON array of steps")),
-                });
+            let steps = read_json(&file).and_then(|v| match v {
+                Value::Array(_) => Ok(v),
+                _ => Err(Fail::invalid("batch needs a JSON array of steps")),
+            });
             match steps {
                 Ok(steps) => ("batch", json!({ "steps": steps })),
                 Err(f) => {
@@ -635,5 +688,42 @@ mod tests {
             let f = launch_args("a", false, &strings(&[bad]), &[]).unwrap_err();
             assert_eq!(f.code, "invalid_argument");
         }
+    }
+
+    #[test]
+    fn multitouch_commands_parse_ranges_and_preserve_target_order() {
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("iph").chain(args.iter().copied()));
+        for n in ["2", "3", "4", "5"] {
+            let count = Some(n.parse::<u8>().unwrap());
+            assert!(matches!(parse(&["tap","A","--long","800","--fingers",n]).unwrap().command,
+                Cmd::Tap { fingers, long: Some(800), .. } if fingers == count));
+            assert!(matches!(parse(&["swipe","up","--drag","--fingers",n]).unwrap().command,
+                Cmd::Swipe { fingers, drag: true, .. } if fingers == count));
+            assert!(matches!(parse(&["pinch","out","--fingers",n]).unwrap().command,
+                Cmd::Pinch { fingers, .. } if fingers == count));
+        }
+        for args in [
+            &["tap", "A", "--fingers", "0"][..],
+            &["swipe", "up", "--fingers", "6"],
+            &["pinch", "out", "--fingers", "1"],
+            &["multitouch", "tap", "A"],
+            &["multitouch", "tap", "a", "b", "c", "d", "e", "f"],
+            &["multitouch", "tap", "a", "b", "--hold", "0"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        let Cmd::Multitouch(cmd) = parse(&["multitouch", "tap", "Map", "50,100", "--hold", "700"]).unwrap().command
+        else {
+            panic!()
+        };
+        assert_eq!(
+            multitouch_args(cmd).unwrap(),
+            json!({"touches":[
+                {"points":[{"at":"Map","ms":0},{"at":"Map","ms":700}]},
+                {"points":[{"at":"50,100","ms":0},{"at":"50,100","ms":700}]}
+            ]})
+        );
+        assert!(matches!(parse(&["multitouch","run","-"]).unwrap().command,
+            Cmd::Multitouch(Multitouch::Run {file}) if file=="-"));
     }
 }

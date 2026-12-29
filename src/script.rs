@@ -135,6 +135,7 @@ const PRELUDE: &str = r#"
   g.find = (selector, o) => call("find", { ...opts(o), selector });
   g.tap = (target, o) => call("tap", { ...opts(o), target });
   g.swipe = (how, o) => call("swipe", typeof how === "string" ? { ...opts(o), direction: how } : { ...opts(o), ...opts(how) });
+  g.multitouch = (spec) => call("multitouch", Array.isArray(spec) ? { touches: spec } : spec);
   g.pinch = (how, o) => call("pinch", typeof how === "string" ? { ...opts(o), direction: how } : { ...opts(o), ...opts(how) });
   g.scroll = (direction, o) => call("scroll", { ...opts(o), direction });
   g.type = (value, o) => {
@@ -467,11 +468,11 @@ pub async fn run<H: ScriptHost>(host: &mut H, code: &str, args: &Map<String, Val
 // ---------------------------------------------------------------------------
 
 /// Calls that send input to the phone.
-const INPUTS: [&str; 9] = ["launch", "tap", "swipe", "pinch", "scroll", "type", "key", "button", "read_list"];
+const INPUTS: [&str; 10] = ["launch", "tap", "swipe", "pinch", "multitouch", "scroll", "type", "key", "button", "read_list"];
 /// Calls that may send several inputs before they fail.
 const MANY_INPUTS: [&str; 2] = ["scroll", "read_list"];
 /// Calls that act on the app the script launched, and so need it in front.
-const NEEDS_APP: [&str; 9] = ["tap", "swipe", "pinch", "scroll", "type", "key", "button", "read_field", "read_list"];
+const NEEDS_APP: [&str; 10] = ["tap", "swipe", "pinch", "multitouch", "scroll", "type", "key", "button", "read_field", "read_list"];
 
 /// A call's arguments after the run's rules have been applied.
 #[derive(Debug)]
@@ -684,14 +685,9 @@ impl PhoneHost<'_> {
         let wait = map.remove("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
         let settle = map.remove("settle").and_then(|v| v.as_bool()).unwrap_or(true);
         let target = map.get("target").cloned().unwrap_or(Value::Null);
-        if let Some(list) = target.as_array() {
-            if map.contains_key("expect") || map.contains_key("ax") {
-                return Err(Fail::invalid("expect and ax require a single tap target"));
-            }
-            return Box::pin(s.tap_sequence(list)).await;
-        }
         let tap: TapArgs = parse_args(&Value::Object(map))?;
-        if let Target::Selector(sel) = parse_target(&target)? {
+        tap.validate()?;
+        if !target.is_array() && let Target::Selector(sel) = parse_target(&target)? {
             if wait > 0 {
                 Box::pin(s.wait_for(&sel, Duration::from_millis(wait))).await?;
             }
@@ -719,10 +715,11 @@ impl PhoneHost<'_> {
                 Ok(r)
             }
             "tap" => self.tap(args).await,
-            "swipe" | "pinch" | "scroll" | "type" | "key" | "button" | "read_list" => {
+            "swipe" | "pinch" | "multitouch" | "scroll" | "type" | "key" | "button" | "read_list" => {
                 let s = &mut *self.session;
                 match cmd {
                     "swipe" => Box::pin(s.cmd_swipe(parse_args(&args)?)).await,
+                    "multitouch" => Box::pin(s.cmd_multitouch(parse_args(&args)?)).await,
                     "pinch" => Box::pin(s.cmd_pinch(parse_args(&args)?)).await,
                     "scroll" => Box::pin(s.scroll_in_app(parse_args(&args)?, self.state.expected_pid)).await,
                     "type" => Box::pin(s.cmd_type(parse_args(&args)?)).await,
@@ -748,7 +745,7 @@ impl PhoneHost<'_> {
             "syslog" => Box::pin(self.session.cmd_syslog(&args)).await,
             "record" => Box::pin(self.session.cmd_record(&args)).await,
             other => Err(Fail::invalid(format!(
-                "a script has no `{other}` (read, find, tap, swipe, pinch, scroll, type, key, button, launch, apps, waitFor, readField, readList, syslog, record)"
+                "a script has no `{other}` (read, find, tap, swipe, pinch, multitouch, scroll, type, key, button, launch, apps, waitFor, readField, readList, syslog, record)"
             ))),
         }
     }
@@ -1348,5 +1345,34 @@ mod tests {
         for (name, code) in BUILTIN {
             assert!(!description(code).is_empty(), "{name} has no description");
         }
+    }
+
+    #[test]
+    fn multitouch_accepts_both_forms_and_counts_as_input() {
+        let mut fake = Fake::default();
+        let (res, _) = go(
+            &mut fake,
+            r#"
+            const strokes = [{points:[{at:"10,20"}, {at:{x:30,y:40}, ms:200}], drag:true}];
+            multitouch(strokes);
+            multitouch({touches: strokes});
+            tap(["One","Two"], {fingers:2});
+            swipe("up", {fingers:3});
+            pinch("in", {fingers:5});
+            throw new Error("stop");
+        "#,
+            json!({}),
+            limits(),
+        );
+        assert_eq!(fake.asked[0], fake.asked[1]);
+        assert_eq!(fake.asked[0].0, "multitouch");
+        assert!(parse_args::<crate::actions::MultitouchArgs>(&fake.asked[0].1).is_ok());
+        assert_eq!(fake.asked[2].1, json!({"target":["One","Two"],"fingers":2}));
+        assert_eq!(fake.asked[3].1["fingers"], 3);
+        assert_eq!(fake.asked[4].1["fingers"], 5);
+        assert!(NEEDS_APP.contains(&"multitouch") && INPUTS.contains(&"multitouch"));
+        let fail = res.unwrap_err();
+        assert_eq!(fail.outcome, Outcome::Unknown);
+        assert_eq!(fail.extra["inputs_sent"], 5);
     }
 }

@@ -35,7 +35,7 @@ use crate::{
     device::{
         display::{ActiveDisplay, Canvas, DisplayInfo, report_point},
         media::{self, CLIENT_SUPPORTED_FEATURES, MediaControl},
-        pinch,
+        multitouch,
     },
     tcp::handle::{AdapterHandle, UdpSocketHandle},
 };
@@ -215,7 +215,7 @@ impl TouchTarget {
 
     /// `plan`, whose contacts are normalized on `on`, in report coordinates.
     /// `None` when they already are.
-    fn place_plan(&self, on: &Canvas, plan: &pinch::Plan) -> Option<pinch::Plan> {
+    fn place_plan(&self, on: &Canvas, plan: &multitouch::Plan) -> Option<multitouch::Plan> {
         if matches!(self, Self::Single) {
             return None;
         }
@@ -224,8 +224,11 @@ impl TouchTarget {
             let (x, y) = self.place(on, at);
             TouchscreenContact { x, y, ..c }
         };
-        let frames = plan.frames.iter().map(|f| pinch::Frame { at: f.at, contacts: f.contacts.map(place) }).collect();
-        Some(pinch::Plan { frames, ..plan.clone() })
+        let frames = plan.frames.iter().map(|f| multitouch::Frame {
+            at: f.at,
+            contacts: f.contacts.iter().copied().map(place).collect(),
+        }).collect();
+        Some(multitouch::Plan { frames, ..*plan })
     }
 }
 
@@ -257,8 +260,8 @@ impl std::error::Error for Unaimed {}
 enum Report<'a> {
     /// One finger: `TOUCHSCREEN_STATE_CONTACT` or `TOUCHSCREEN_STATE_RELEASE` at a point.
     One(u8, u16, u16),
-    /// The fingers of a pinch.
-    Pair(&'a [TouchscreenContact]),
+    /// All contacts in one report, including lifts.
+    Multi(&'a [TouchscreenContact]),
 }
 
 /// Whether the phone has a touchscreen per display: by this connection's
@@ -312,7 +315,7 @@ fn route(target: &TouchTarget, report: Report<'_>, timestamp: Option<u64>) -> Re
     };
     let bytes = match report {
         Report::One(state, x, y) => build_touchscreen_report(state, x, y, timestamp),
-        Report::Pair(contacts) => build_multitouch_report(contacts, timestamp)?,
+        Report::Multi(contacts) => build_multitouch_report(contacts, timestamp)?,
     };
     Ok((service, bytes))
 }
@@ -346,10 +349,10 @@ pub struct InputSession {
     last_release: Option<Instant>,
     /// Touch and button reports written so far.
     reports: u64,
-    /// The two fingers of a pinch while they may be down on the phone.
-    pair_held: Option<[TouchscreenContact; 2]>,
+    /// Contacts that may be down on the phone.
+    held_contacts: Vec<TouchscreenContact>,
     /// Where those fingers are.
-    pair_target: TouchTarget,
+    held_target: TouchTarget,
     /// This connection's touchscreens, as `(service id, display uniqueId)`,
     /// when the phone listed them.
     touchscreens: Option<Vec<(u64, String)>>,
@@ -453,8 +456,8 @@ impl InputSession {
             started: Instant::now(),
             last_release: None,
             reports: 0,
-            pair_held: None,
-            pair_target: TouchTarget::Single,
+            held_contacts: Vec::new(),
+            held_target: TouchTarget::Single,
             touchscreens,
             several_known,
             displays: None,
@@ -578,6 +581,10 @@ impl InputSession {
         self.reports
     }
 
+    pub(super) fn has_held_contacts(&self) -> bool {
+        !self.held_contacts.is_empty()
+    }
+
     async fn contact(&mut self, target: &TouchTarget, x: u16, y: u16) -> Result<()> {
         crate::device::ax::trace(|| format!("contact {x},{y}"));
         touch(&mut self.hid, target, Report::One(TOUCHSCREEN_STATE_CONTACT, x, y))
@@ -691,21 +698,21 @@ impl InputSession {
         Ok(())
     }
 
-    /// Two fingers moving together or turning, then lifted. Every frame counts
+    /// Play all contacts on a shared timeline. Every frame counts
     /// in [`reports_sent`](Self::reports_sent). The plan's contacts are
     /// normalized on `on`.
-    pub async fn pinch(&mut self, on: &Canvas, plan: &pinch::Plan) -> Result<()> {
+    pub async fn multitouch(&mut self, on: &Canvas, plan: &multitouch::Plan) -> Result<()> {
         let target = self.aim(Some(on)).await?;
         let placed = target.place_plan(on, plan);
         let plan = placed.as_ref().unwrap_or(plan);
         self.gap().await;
-        crate::device::ax::trace(|| format!("pinch {} frames, span {:?}", plan.frames.len(), plan.span));
-        self.pair_target = target.clone();
+        crate::device::ax::trace(|| format!("multitouch {} frames, {} fingers", plan.frames.len(), plan.max_fingers));
+        self.held_target = target.clone();
         let (hid, reports) = (&mut self.hid, &mut self.reports);
-        let played = pinch::play(plan, &mut self.pair_held, async |contacts: &[TouchscreenContact]| -> Result<()> {
-            touch(hid, &target, Report::Pair(contacts))
+        let played = multitouch::play(plan, &mut self.held_contacts, async |contacts: &[TouchscreenContact]| -> Result<()> {
+            touch(hid, &target, Report::Multi(contacts))
                 .await
-                .map_err(|e| anyhow!("touch pinch: {e:?}"))?;
+                .map_err(|e| anyhow!("multitouch: {e:?}"))?;
             *reports += 1;
             Ok(())
         })
@@ -714,18 +721,20 @@ impl InputSession {
         played
     }
 
-    /// Lift a pinch that was cut off, so no finger stays down on the phone.
+    /// Lift a gesture that was cut off, so no finger stays down on the phone.
     /// Bounded: a session given up after an error may have a dead connection.
     async fn lift_held(&mut self) {
-        let Some(pair) = self.pair_held.take() else {
+        if self.held_contacts.is_empty() {
             return;
-        };
-        let lifted = pinch::lifted(&pair);
-        let _ = tokio::time::timeout(
+        }
+        let lifted = multitouch::lifted(&self.held_contacts);
+        if let Ok(Ok(())) = tokio::time::timeout(
             Duration::from_secs(2),
-            touch(&mut self.hid, &self.pair_target, Report::Pair(&lifted)),
-        )
-        .await;
+            touch(&mut self.hid, &self.held_target, Report::Multi(&lifted)),
+        ).await {
+            self.held_contacts.clear();
+            self.reports += 1;
+        }
         self.last_release = Some(Instant::now());
     }
 
@@ -1050,7 +1059,7 @@ mod tests {
             TouchscreenContact { identity: 0, touching: true, x: 100, y: 200 },
             TouchscreenContact { identity: 1, touching: true, x: 300, y: 400 },
         ];
-        let (service, bytes) = route(&TouchTarget::Single, Report::Pair(&pair), Some(5)).unwrap();
+        let (service, bytes) = route(&TouchTarget::Single, Report::Multi(&pair), Some(5)).unwrap();
         assert_eq!((service, bytes), (257, build_multitouch_report(&pair, Some(5)).unwrap()));
         // The inner display of a Duo has its own touchscreen.
         let inner = TouchTarget::Display { service: 258, display: inner(Rotation::R270) };
@@ -1067,7 +1076,8 @@ mod tests {
         for at in [(0.0, 0.0), (201.0, 437.0), (37.3, 811.9), (402.0, 874.0), (-3.0, 900.0)] {
             assert_eq!(TouchTarget::Single.place(&on, at), (normalize(at.0, 402.0), normalize(at.1, 874.0)), "{at:?}");
         }
-        let plan = pinch::plan(&pinch::Spec {
+        let plan = crate::device::pinch::plan(&crate::device::pinch::Spec {
+            fingers: 2,
             screen: on.size,
             center: (201.0, 437.0),
             scale: 2.0,
@@ -1075,13 +1085,14 @@ mod tests {
             duration: Duration::from_millis(100),
         })
         .unwrap();
-        assert!(TouchTarget::Single.place_plan(&on, &plan).is_none());
+        assert!(TouchTarget::Single.place_plan(&on, &plan.motion).is_none());
     }
 
     #[test]
     fn a_pinch_on_a_turned_display_has_its_contacts_turned() {
         let on = inner(Rotation::R270).canvas(Space::Screen);
-        let plan = pinch::plan(&pinch::Spec {
+        let plan = crate::device::pinch::plan(&crate::device::pinch::Spec {
+            fingers: 2,
             screen: on.size,
             center: (951.0 * 0.4, 669.0 * 0.6),
             scale: 2.0,
@@ -1090,14 +1101,47 @@ mod tests {
         })
         .unwrap();
         let target = TouchTarget::Display { service: 258, display: inner(Rotation::R270) };
-        let placed = target.place_plan(&on, &plan).unwrap();
-        assert_eq!(placed.frames.len(), plan.frames.len());
-        for (a, b) in plan.frames.iter().zip(&placed.frames) {
+        let placed = target.place_plan(&on, &plan.motion).unwrap();
+        assert_eq!(placed.frames.len(), plan.motion.frames.len());
+        for (a, b) in plan.motion.frames.iter().zip(&placed.frames) {
             for (c, d) in a.contacts.iter().zip(&b.contacts) {
                 // rot270: (u, v) lands on (1 - v, u).
                 assert!((d.x as i32 - (65535 - c.y as i32)).abs() <= 1, "{c:?} -> {d:?}");
                 assert!((d.y as i32 - c.x as i32).abs() <= 1, "{c:?} -> {d:?}");
                 assert_eq!((d.identity, d.touching), (c.identity, c.touching));
+            }
+        }
+    }
+
+    #[test]
+    fn all_five_contacts_including_lifts_follow_the_duo_rotation() {
+        for rotation in [Rotation::R90, Rotation::R180, Rotation::R270] {
+            let display = inner(rotation);
+            let on = display.canvas(Space::Screen);
+            let target = TouchTarget::Display { service: 258, display };
+            let plan = multitouch::swipe(
+                on.size,
+                (180.0, 420.0),
+                (360.0, 210.0),
+                5,
+                Duration::from_millis(300),
+                Motion::Place,
+            )
+            .unwrap();
+            let rotated = target.place_plan(&on, &plan).unwrap();
+            for (a, b) in plan.frames.iter().zip(&rotated.frames) {
+                assert_eq!(a.at, b.at);
+                assert_eq!(b.contacts.len(), 5);
+                for (src, dest) in a.contacts.iter().zip(&b.contacts) {
+                    let (x, y) = match rotation {
+                        Rotation::R90 => (src.y, u16::MAX - src.x),
+                        Rotation::R180 => (u16::MAX - src.x, u16::MAX - src.y),
+                        Rotation::R270 => (u16::MAX - src.y, src.x),
+                        Rotation::R0 => unreachable!(),
+                    };
+                    assert_eq!(*dest, TouchscreenContact { x, y, ..*src });
+                }
+                assert_eq!(route(&target, Report::Multi(&b.contacts), Some(0)).unwrap().0, 258);
             }
         }
     }

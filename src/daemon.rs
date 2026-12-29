@@ -63,6 +63,7 @@ async fn dispatch(s: &mut Session, cmd: &str, args: &Value) -> Res {
         "find" => Box::pin(s.cmd_find(parse_args(args)?)).await,
         "tap" => Box::pin(s.cmd_tap(parse_args(args)?)).await,
         "swipe" => Box::pin(s.cmd_swipe(parse_args(args)?)).await,
+        "multitouch" => Box::pin(s.cmd_multitouch(parse_args(args)?)).await,
         "pinch" => Box::pin(s.cmd_pinch(parse_args(args)?)).await,
         "scroll" => Box::pin(s.cmd_scroll(parse_args(args)?)).await,
         "type" => Box::pin(s.cmd_type(parse_args(args)?)).await,
@@ -366,5 +367,38 @@ mod tests {
         let (client, mut daemon_end) = tokio::io::duplex(64);
         drop(client);
         assert!(turn(&mut daemon_end, &session).await.is_none());
+    }
+
+    #[test]
+    fn multitouch_preflight_rejects_invalid_commands_before_input() {
+        // Like the CLI, give the nested command futures room in debug builds.
+        std::thread::Builder::new().stack_size(64 << 20).spawn(preflight).unwrap().join().unwrap();
+    }
+
+    #[tokio::main(flavor = "current_thread")]
+    async fn preflight() {
+        let mut session = Session::new("00000000-TESTONLY-NOPHONE".into(), Config::default());
+        session.simulated_gestures = Some(Vec::new());
+        for (cmd, args, message) in [
+            ("tap", json!({"target":"Map","ax":true,"fingers":2}), "ax"),
+            ("tap", json!({"target":"Map","fingers":0}), "fingers"),
+            ("swipe", json!({"direction":"up","fingers":6}), "fingers"),
+            ("pinch", json!({"direction":"in","fingers":1}), "fingers"),
+            ("multitouch", json!({"touches":[]}), "touches"),
+            ("multitouch", json!({"touches":vec![json!({"points":[{"at":"Map"}]}); 6]}), "0 ms: 6 simultaneous"),
+            ("multitouch", json!({"touches":[{"points":[]}]}), "touches[0].points"),
+            ("multitouch", json!({"touches":[{"points":[{"at":"Map"},{"at":"100,200"}]}]}), "touches[0].points[1]"),
+            (
+                "multitouch",
+                json!({"touches":[{"points":[{"at":"Map"}]},{"points":[{"at":"NaN,0"}]}]}),
+                "touches[1].points[0]",
+            ),
+        ] {
+            let fail = Box::pin(dispatch(&mut session, cmd, &args)).await.unwrap_err();
+            assert_eq!(fail.outcome, crate::reply::Outcome::NotSent);
+            assert_eq!(fail.code, "invalid_argument");
+            assert!(fail.message.contains(message), "{fail}");
+        }
+        assert!(session.simulated_gestures.unwrap().is_empty());
     }
 }

@@ -131,6 +131,8 @@ After `launch`, that app must stay in front; if another one comes up, the script
 
 ## Zooming and rotating
 
+Use `--fingers N` on `tap` and `swipe` (1–5) or `pinch` (2–5), e.g. `iph swipe up --fingers 3`. Scripts and MCP use `fingers`. `--ax` requires one finger. `tap([a,b], {fingers:2})` stays sequential. For separate simultaneous targets use `iph multitouch tap A B --hold 300`. For independent paths use `iph multitouch run <file or ->`, `iph_multitouch` or `multitouch({touches:[{points:[{at:"A"},{at:"A",ms:500}]},{points:[{at:"B",ms:200}]}]})`. Resolve all targets on one screen. Times are absolute milliseconds, first defaults to 0. One point taps for 50 ms. Allow 10 s total and five simultaneous contacts including lifts.
+
 `iph pinch out` spreads two fingers (zoom in), `iph pinch in` pinches them (zoom out); `--scale 1.5` sets the ratio (0.25 to 4) and `--rotate 90` turns them (degrees, clockwise is positive), alone or together. They meet in the middle of the screen, or at `--at <selector | x,y>`, for example on the map or image to zoom. A screen that does not zoom answers `ok: true` with `screen_changed: false`, so check that the zoom happened (`find` the element and compare its frame, or `iph screenshot`) instead of assuming it. Fingers that land on a tappable row or button can activate it (a pinch from the middle of Settings opened the row under it once), so aim `--at` at the content to zoom. A point too close to the edge for both fingers fails with `not_sent`. Like any input, never repeat a pinch whose outcome is `unknown`.
 
 ## Typing
@@ -159,7 +161,7 @@ iph syslog stop
 
 ## Commands at a glance
 
-`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps` (bundle ids), `screenshot`, `record`, `script`, `run`, `scripts`, `batch`, `dnd`, `syslog`, `doctor`, `connect --ip <IP>`, `devices`, `stop`. `iph <command> --help` has the flags; add `--human` to read a result yourself.
+`read`, `find`, `tap`, `swipe`, `pinch`, `multitouch`, `scroll`, `type`, `key`, `button`, `launch`, `apps` (bundle ids), `screenshot`, `record`, `script`, `run`, `scripts`, `batch`, `dnd`, `syslog`, `doctor`, `connect --ip <IP>`, `devices`, `stop`. `iph <command> --help` has the flags; add `--human` to read a result yourself.
 
 ## When something is off
 

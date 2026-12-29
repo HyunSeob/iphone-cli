@@ -152,9 +152,11 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 | `iph setup` / `iph doctor` | 준비 · 점검 |
 | `iph read [--app] [--all] [--full] [--raw] [--max-age ms] [--request-id ID] [--reask]` | 화면 요소 목록. `--all` 화면 밖 포함, `--full` 식별자 포함(약 0.5초 더), `--raw` 번호 붙은 속성 전부, `--app` 앞에 뜬 앱과 그 아래 요소만(별도 웹 프로세스가 그리는 웹뷰 내용 포함). 앞에 뜬 앱이 앱 요소 하나만 보여 주면 최대 3초 동안 다시 읽고, 그래도 비면 `no_elements` 경고를 붙입니다 |
 | `iph find <셀렉터>` | 셀렉터에 맞는 요소 |
-| `iph tap <셀렉터 \| x,y> [--long ms] [--double] [--no-wait] [--expect 셀렉터] [--ax]` | 요소 가운데(또는 좌표) 탭. 화면이 바뀌고 멈출 때까지 기다린 뒤 그 화면(`elements`, `iph read`와 같은 형식)을 결과에 담아 주므로 다시 읽지 않아도 됩니다. `--no-wait`는 탭 직후 한 번만 읽고 `elements`를 주지 않습니다 |
-| `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--duration ms] [--drag]` | 밀기. `--drag`는 멈춘 뒤 손을 떼서 관성 없이 옮깁니다 |
-| `iph pinch [in\|out] [--scale F] [--rotate 각도] [--at 셀렉터 \| x,y] [--duration ms]` | 두 손가락 제스처. `out`은 벌려서(배율 2, 확대) `in`은 오므려서(배율 0.5, 축소) 움직이고, `--scale`은 0.25~4, `--rotate`는 도(°) 단위로 시계 방향이 양수입니다. 손가락은 화면 가운데나 `--at`에서 만납니다. 확대되지 않는 화면에서는 `screen_changed: false`가 정상입니다 |
+| `iph tap <셀렉터 \| x,y> [--fingers N] [--long ms] [--double] [--no-wait] [--expect 셀렉터] [--ax]` | 요소 가운데(또는 좌표) 탭. 화면이 바뀌고 멈출 때까지 기다린 뒤 그 화면(`elements`, `iph read`와 같은 형식)을 결과에 담아 주므로 다시 읽지 않아도 됩니다. `--no-wait`는 탭 직후 한 번만 읽고 `elements`를 주지 않습니다 |
+| `iph swipe <up\|down\|left\|right \| x1,y1,x2,y2> [--fingers N] [--duration ms] [--drag]` | 밀기. `--drag`는 멈춘 뒤 손을 떼서 관성 없이 옮깁니다 |
+| `iph pinch [in\|out] [--fingers N] [--scale F] [--rotate 각도] [--at 셀렉터 \| x,y] [--duration ms]` | 손가락 2~5개(기본 2개). `out`은 벌려서(배율 2, 확대) `in`은 오므려서(배율 0.5, 축소) 움직이고, `--scale`은 0.25~4, `--rotate`는 도(°) 단위로 시계 방향이 양수입니다. 손가락은 화면 가운데나 `--at`에서 만납니다. 확대되지 않는 화면에서는 `screen_changed: false`가 정상입니다 |
+| `iph multitouch tap <대상> <대상> … [--hold ms]` | 셀렉터나 좌표 2~5곳을 동시에 누릅니다(기본 50ms) |
+| `iph multitouch run <파일 또는 ->` | 파일이나 표준 입력에서 손가락별 경로와 시각을 JSON으로 읽습니다 |
 | `iph scroll <up\|down> [--until 셀렉터] [--max N] [--ax-at 셀렉터]` | 한 칸 스크롤, 또는 요소가 보일 때까지 |
 | `iph type <글> [--clear] [--submit]` | 키보드가 올라온 칸에 붙여넣기로 입력 (한글 · 이모지 가능). 클립보드는 되돌리고, 칸의 값을 확인합니다 |
 | `iph key <키>` | `return`, `esc`, `tab`, `cmd+a` … |
@@ -169,6 +171,23 @@ Apple 기기 연결 서비스가 필요합니다. CLI·MCP·스크립트는 선�
 | `iph dnd <on\|off\|status>` | 방해금지 모드를 켜기, 원래 집중 모드로 되돌리기, 지금 상태 보기 |
 | `iph syslog <start\|read\|stop\|status> [--app 앱] [--process 이름] [--pid N] [--level L] [--after SEQ] [--grep RE] [--max N] [-o 파일]` | 다른 명령을 쓰는 동안 폰의 로그를 메모리에 모읍니다. `read`는 끝내지 않고 새로 들어온 항목만 돌려주고, `stop`은 조건에 맞는 최근 항목을 돌려줄 수 있습니다. 아래 [폰 로그](#폰-로그) |
 | `iph stop` | 이 폰의 상주 프로세스 종료 |
+
+### 여러 손가락으로 조작하기
+
+`iph tap "지도" --fingers 2 --double`은 대상을 중심으로 두 손가락을 두 번 누릅니다. `iph swipe up --fingers 3`은 세 손가락을 나란히 움직입니다. 탭과 스와이프는 1~5개(기본 1개), 핀치는 2~5개(기본 2개)를 지원합니다. `--ax`는 한 손가락일 때만 가능합니다. 가장자리에서는 간격을 줄이고, 공간이 부족하면 입력 전에 멈춥니다.
+
+`tap([a, b], {fingers: 2})`는 두 손가락으로 a와 b를 차례로 누릅니다. 서로 다른 곳을 동시에 누르려면 `iph multitouch tap "왼쪽" "오른쪽" --hold 300`을 쓰세요. 아래 예시는 첫 손가락을 움직이다가 200ms에 다른 곳을 50ms 동안 누릅니다.
+
+```sh
+iph multitouch run - <<'JSON'
+{"touches":[
+  {"points":[{"at":"80,700"},{"at":"160,700","ms":300},{"at":"160,700","ms":800}],"drag":true},
+  {"points":[{"at":"320,700","ms":200}]}
+]}
+JSON
+```
+
+`at`에는 `"x,y"`, `{"x":80,"y":700}` 또는 셀렉터를 넣습니다. 모든 대상을 같은 화면에서 찾습니다. `ms`는 시작부터의 절대 시각으로 첫 점만 생략할 수 있습니다(기본 0). 점이 여러 개면 시각은 감소할 수 없고 마지막 시각이 처음보다 커야 합니다. 점 사이를 직선으로 이동하며 같은 위치를 반복하면 그동안 누르고 있습니다. `drag: true`이면 마지막 이동을 감속하고 끝에서 120ms 더 멈춥니다. 전체 10초, 떼는 순간까지 동시 접촉 5개가 한도입니다. 다섯 손가락을 모두 썼다면 뗀 뒤 최소 16ms 후에 다음 터치를 시작하세요. `run`에는 `touches` 배열만 넘겨도 됩니다.
 
 ### 화면 읽기가 오래 걸릴 때
 
@@ -347,10 +366,11 @@ iph scripts                            # 저장된 스크립트 목록
 | 함수 | 내용 |
 |---|---|
 | `read(opts)` · `find(selector, opts)` · `apps()` | 같은 이름의 명령과 인자 · 결과가 같습니다 |
-| `tap(target, {ax, expect, long_ms, double, timeout_ms, settle})` | 셀렉터면 나타날 때까지 최대 5초 기다리고, 두 번 연속 같은 자리에 있을 때 누릅니다 (막 뜬 화면은 줄이 밀릴 수 있습니다). 끄려면 `settle: false` |
-| `tap([a, b, …])` | 지금 화면에서 여러 개를 이어서 탭. 중간에 다시 읽지 않습니다 (키패드용) |
-| `swipe(방향 \| {from, to}, {duration_ms, drag})` · `scroll(방향, {until, max, ax_at})` | 밀기 · 스크롤 |
-| `pinch(방향 \| {scale, rotate, at}, {duration_ms})` | 두 손가락으로 오므리기 · 벌리기 · 돌리기 (`iph pinch`와 같음) |
+| `tap(target, {fingers, ax, expect, long_ms, double, timeout_ms, settle})` | 셀렉터면 나타날 때까지 최대 5초 기다리고, 두 번 연속 같은 자리에 있을 때 누릅니다 (막 뜬 화면은 줄이 밀릴 수 있습니다). 끄려면 `settle: false` |
+| `tap([a, b, …], {fingers})` | 지금 화면에서 여러 개를 이어서 탭. 중간에 다시 읽지 않습니다 (키패드용) |
+| `swipe(방향 \| {from, to}, {duration_ms, drag, fingers})` · `scroll(방향, {until, max, ax_at})` | 밀기 · 스크롤 |
+| `pinch(방향 \| {scale, rotate, at}, {duration_ms, fingers})` | 손가락 2~5개로 오므리기 · 벌리기 · 돌리기 (`iph pinch`와 같음) |
+| `multitouch(strokes)` · `multitouch({touches: strokes})` | 손가락별 위치와 시각 지정 |
 | `type(글, {clear, submit})` · `key(이름)` · `button(이름)` | 입력 · 키 · 버튼 |
 | `launch(앱, {restart, arguments, environment})` | 실행하고 앞에 나왔는지 확인. `restart`는 껐다 켜서 첫 화면에서 시작. `arguments`(글자 배열)와 `environment`(글자 값 객체)는 새 프로세스에 넘기며 `restart`를 함께 켭니다 |
 | `waitFor(selector, {timeout_ms})` | 요소가 나올 때까지 (기본 8초). 시스템 창(Face ID 등)이 앱을 잠깐 덮어도 기다립니다 |
@@ -380,9 +400,10 @@ iph scripts                            # 저장된 스크립트 목록
 |---|---|
 | `launch: <앱>` 또는 `{app, restart, arguments, environment}` | 실행하고 앞에 나왔는지 확인 |
 | `wait_for: <셀렉터>` 또는 `{selector, timeout_ms}` | 요소가 나올 때까지 (기본 8초) |
-| `tap: <셀렉터>` 또는 `{selector, ax, expect, long_ms, double, timeout_ms}` · `tap: [셀렉터, …]` | 탭 · 이어서 탭 |
-| `type: <글>` 또는 `{text, clear, submit}` · `swipe: <방향>` 또는 `{from, to, duration_ms, drag}` | 입력 · 밀기 |
-| `pinch: <in\|out>` 또는 `{direction, scale, rotate, at, duration_ms}` | 두 손가락으로 오므리기 · 벌리기 · 돌리기 |
+| `tap: <셀렉터>` 또는 `{selector, fingers, ax, expect, long_ms, double, timeout_ms}` · `tap: [셀렉터, …]` | 탭 · 이어서 탭 |
+| `type: <글>` 또는 `{text, clear, submit}` · `swipe: <방향>` 또는 `{from, to, duration_ms, drag, fingers}` | 입력 · 밀기 |
+| `pinch: <in\|out>` 또는 `{direction, scale, rotate, at, duration_ms, fingers}` | 손가락 2~5개로 오므리기 · 벌리기 · 돌리기 |
+| `multitouch: [stroke, …]` · `multitouch: {touches: […]}` | 스크립트와 같은 경로 형식 |
 | `scroll_until: <셀렉터>` 또는 `{selector, direction, max}` | 보일 때까지 스크롤 |
 | `read_field: {name, selector, take, regex}` · `read_list: {name, row, columns, …}` | 값 하나 · 목록 읽기 (`readField` · `readList`와 같음) |
 | `assert: <셀렉터>` · `button: home` · `key: return` · `sleep: 500` | 있어야 진행 · 버튼 · 키 · 대기(ms) |
@@ -405,7 +426,7 @@ ln -s "$PWD/skills/iph" ~/.claude/skills/iph                    # Claude Code
 ln -s "$PWD/skills/iph" ~/.codex/skills/iph                     # Codex
 ```
 
-도구: `iph_connect`, `iph_read`, `iph_find`, `iph_tap`, `iph_swipe`, `iph_pinch`, `iph_scroll`, `iph_type`, `iph_key`, `iph_button`, `iph_launch`, `iph_apps`, `iph_screenshot`, `iph_record`, `iph_batch`, `iph_script`, `iph_run`, `iph_scripts`, `iph_doctor`, `iph_dnd`, `iph_syslog`. 인자와 결과는 CLI와 같고, `iph_launch`는 `arguments`(글자 배열)와 `environment`(글자 값 객체)를 받습니다. `iph_script`는 `code`(자바스크립트)와 `args`를, `iph_run`은 `name`과 `args`를 받습니다. 에이전트용 안내는 [skills/iph/SKILL.md](skills/iph/SKILL.md)에 있습니다.
+도구: `iph_connect`, `iph_read`, `iph_find`, `iph_tap`, `iph_swipe`, `iph_pinch`, `iph_multitouch`, `iph_scroll`, `iph_type`, `iph_key`, `iph_button`, `iph_launch`, `iph_apps`, `iph_screenshot`, `iph_record`, `iph_batch`, `iph_script`, `iph_run`, `iph_scripts`, `iph_doctor`, `iph_dnd`, `iph_syslog`. 인자와 결과는 CLI와 같고, `iph_launch`는 `arguments`(글자 배열)와 `environment`(글자 값 객체)를 받습니다. `iph_script`는 `code`(자바스크립트)와 `args`를, `iph_run`은 `name`과 `args`를 받습니다. 에이전트용 안내는 [skills/iph/SKILL.md](skills/iph/SKILL.md)에 있습니다.
 
 ## 속도
 
